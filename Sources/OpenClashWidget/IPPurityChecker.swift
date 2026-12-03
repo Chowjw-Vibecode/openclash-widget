@@ -13,13 +13,22 @@ final class IPPurityChecker {
         self.session = URLSession(configuration: config)
     }
 
-    /// 探测当前默认出口（命中 ip-api.com 的分流规则）
+    /// 探测当前默认出口（命中 ip-api.com / ipwho.is / Cloudflare trace 的默认分流规则）
     func probeDefault() async -> IPPurityInfo? {
         if let primary = await queryIPAPI(ip: nil) {
             return await enrichWithIPAPIIs(base: primary)
         }
         if let fallback = await probeIPWhoIs(ip: nil) {
             return await enrichWithIPAPIIs(base: fallback)
+        }
+        // 第三兜底：通过 Cloudflare 1.1.1.1/cdn-cgi/trace 拿默认出口 IP，再查归属与风险
+        if let exitIP = await fetchTraceIP(urlString: "https://1.1.1.1/cdn-cgi/trace") {
+            if let info = await queryIPAPI(ip: exitIP) {
+                return await enrichWithIPAPIIs(base: info)
+            }
+            if let info = await probeIPWhoIs(ip: exitIP) {
+                return await enrichWithIPAPIIs(base: info)
+            }
         }
         return nil
     }

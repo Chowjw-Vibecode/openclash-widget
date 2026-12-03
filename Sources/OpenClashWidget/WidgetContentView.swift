@@ -29,11 +29,47 @@ struct WidgetContentView: View {
     @ObservedObject var appState: AppState
     let isPopover: Bool
     let openSettings: () -> Void
+    var onPopoverHeightChange: ((CGFloat) -> Void)? = nil
 
     @State private var showNetworkDetails: Bool = false
     @State private var draggingCandidate: String? = nil
     @State private var candidateSearchText: String = ""
     @State private var expandedPurityGroup: String? = nil
+
+    private var desiredPopoverHeight: CGFloat {
+        // 精准估算内容高度并限制在 [250, 620]，避免 NSPopover 布局抖动或越界
+        var h: CGFloat = 28 // 上下 padding
+        h += 42             // headerBar
+        if appState.statusBanner != nil { h += 34 }
+        h += 44             // networkDiagnosticSection 基础条
+        if showNetworkDetails {
+            let issueLines = CGFloat(appState.diagnostics.issues.count) * 18
+            let ifaceLines = CGFloat(max(1, appState.diagnostics.interfaces.count)) * 34
+            h += 95 + issueLines + ifaceLines
+        }
+        if appState.overallStatus != .standby && appState.overallStatus != .offline {
+            h += 34         // modeSwitcherBar
+        }
+        h += 12             // divider
+        if appState.overallStatus == .standby || appState.displayedGroups.isEmpty {
+            h += 150
+        } else {
+            for g in appState.displayedGroups {
+                h += 58     // 单条策略卡片高度 + spacing
+                if expandedPurityGroup == g.groupName && appState.purityInfo(for: g) != nil {
+                    h += 76
+                }
+                if appState.expandedGroupName == g.groupName {
+                    h += 30 // 候选标题栏
+                    if g.candidates.count > 15 { h += 36 }
+                    let visibleRows = min(g.candidates.count, 10)
+                    h += CGFloat(visibleRows) * 30 + 12
+                }
+            }
+        }
+        h += 28             // footerBar
+        return min(620, max(250, h))
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -63,8 +99,18 @@ struct WidgetContentView: View {
             footerBar
         }
         .padding(14)
-        .frame(width: isPopover ? 376 : nil, height: isPopover ? 520 : nil, alignment: .topLeading)
-        .frame(maxWidth: isPopover ? 376 : .infinity, maxHeight: isPopover ? 520 : .infinity, alignment: .topLeading)
+        .frame(width: isPopover ? 376 : nil, alignment: .topLeading)
+        .frame(maxWidth: isPopover ? 376 : .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .onAppear {
+            if isPopover {
+                onPopoverHeightChange?(desiredPopoverHeight)
+            }
+        }
+        .onChange(of: desiredPopoverHeight) { _, newHeight in
+            if isPopover {
+                onPopoverHeightChange?(newHeight)
+            }
+        }
     }
 
     // MARK: - Header

@@ -483,8 +483,14 @@ final class AppState: ObservableObject {
                 self.candidateDelays[expGroup.selectedChild] = liveDelay
             }
 
-            // 长周期（每 5 分钟）或首次启动时自动探测各策略组底层节点的出口 IP 纯净度
-            if config.enableIPPurityCheck && (leafPurityMap.isEmpty || Date().timeIntervalSince(lastPurityCheckAt) >= 300) {
+            // 长周期（每 5 分钟）重测，或检测到任意展示策略组缺失纯净度（含 URLTest 切换了新底层节点）时自动补测
+            let hasMissingPurity = items.contains { g in
+                let u = g.resolvedLeaf.uppercased()
+                guard u != "DIRECT" && u != "REJECT" && u != "REJECT-DROP" && u != "PASS" && u != "--" else { return false }
+                let isTestable = IPPurityChecker.isDefaultLikeGroup(g.groupName) || !IPPurityChecker.traceURLs(for: g.groupName).isEmpty
+                return isTestable && leafPurityMap[g.resolvedLeaf] == nil
+            }
+            if config.enableIPPurityCheck && (hasMissingPurity || Date().timeIntervalSince(lastPurityCheckAt) >= 300) {
                 Task { await refreshIPPurity(force: false) }
             }
         } catch {

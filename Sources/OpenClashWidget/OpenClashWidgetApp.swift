@@ -132,11 +132,34 @@ final class OpenClashWidgetAppDelegate: NSObject, NSApplicationDelegate, NSPopov
         popover = NSPopover()
         popover.behavior = .transient
         popover.animates = true
-        popover.contentSize = NSSize(width: 376, height: 520)
+        popover.contentSize = NSSize(width: 376, height: initialPopoverHeight())
         popover.delegate = self
     }
 
+    private func initialPopoverHeight() -> CGFloat {
+        let base: CGFloat = 158
+        if appState.overallStatus == .standby || appState.displayedGroups.isEmpty {
+            return 308
+        }
+        var h = base + CGFloat(appState.displayedGroups.count) * 58
+        if let exp = appState.expandedGroupName,
+           let g = appState.displayedGroups.first(where: { $0.groupName == exp }) {
+            h += 30 + (g.candidates.count > 15 ? 36 : 0) + CGFloat(min(g.candidates.count, 10)) * 30 + 12
+        }
+        return min(620, max(250, h))
+    }
+
+    private func updatePopoverHeight(_ height: CGFloat) {
+        let clamped = min(620, max(250, height))
+        if abs(popover.contentSize.height - clamped) >= 4 {
+            popover.contentSize = NSSize(width: 376, height: clamped)
+            popover.contentViewController?.preferredContentSize = NSSize(width: 376, height: clamped)
+        }
+    }
+
     private func attachPopoverContent() {
+        let initH = initialPopoverHeight()
+        popover.contentSize = NSSize(width: 376, height: initH)
         if popover.contentViewController != nil { return }
         let hosting = NSHostingController(
             rootView: WidgetContentView(
@@ -145,10 +168,13 @@ final class OpenClashWidgetAppDelegate: NSObject, NSApplicationDelegate, NSPopov
                 openSettings: { [weak self] in
                     self?.popover.performClose(nil)
                     self?.openSettingsWindow()
+                },
+                onPopoverHeightChange: { [weak self] newHeight in
+                    self?.updatePopoverHeight(newHeight)
                 }
             )
         )
-        hosting.preferredContentSize = NSSize(width: 376, height: 520)
+        hosting.preferredContentSize = NSSize(width: 376, height: initH)
         hosting.sizingOptions = []
         popover.contentViewController = hosting
     }
