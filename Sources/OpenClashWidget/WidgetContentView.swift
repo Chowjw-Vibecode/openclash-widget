@@ -1,3 +1,4 @@
+import SharedKit
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -32,6 +33,7 @@ struct WidgetContentView: View {
     @State private var showNetworkDetails: Bool = false
     @State private var draggingCandidate: String? = nil
     @State private var candidateSearchText: String = ""
+    @State private var expandedPurityGroup: String? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -61,8 +63,8 @@ struct WidgetContentView: View {
             footerBar
         }
         .padding(14)
-        .frame(width: isPopover ? 360 : nil, height: isPopover ? 500 : nil, alignment: .topLeading)
-        .frame(maxWidth: isPopover ? 360 : .infinity, maxHeight: isPopover ? 500 : .infinity, alignment: .topLeading)
+        .frame(width: isPopover ? 376 : nil, height: isPopover ? 520 : nil, alignment: .topLeading)
+        .frame(maxWidth: isPopover ? 376 : .infinity, maxHeight: isPopover ? 520 : .infinity, alignment: .topLeading)
     }
 
     // MARK: - Header
@@ -220,13 +222,13 @@ struct WidgetContentView: View {
 
                     if appState.diagnostics.severity != .ok, let firstIssue = appState.diagnostics.issues.first {
                         Text(firstIssue)
-                            .font(.system(size: 11, weight: .semibold))
+                            .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(diagTint)
                             .lineLimit(2)
                             .multilineTextAlignment(.leading)
                     } else {
                         Text(appState.diagnostics.summaryLine)
-                            .font(.system(size: 10.5, design: .monospaced))
+                            .font(.system(size: 11.5, design: .monospaced))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -480,12 +482,31 @@ struct WidgetContentView: View {
                         .fill(group.status.color)
                         .frame(width: 7.5, height: 7.5)
 
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(group.groupName)
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .lineLimit(1)
+                    VStack(alignment: .leading, spacing: 2.5) {
+                        HStack(spacing: 5) {
+                            Text(group.groupName)
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .lineLimit(1)
+                            if let purity = appState.purityInfo(for: group) {
+                                Button {
+                                    withAnimation(.easeInOut(duration: 0.16)) {
+                                        expandedPurityGroup = (expandedPurityGroup == group.groupName) ? nil : group.groupName
+                                    }
+                                } label: {
+                                    Text(purity.richBadgeText)
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .foregroundStyle(purityColor(purity.levelRaw))
+                                        .lineLimit(1)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(purityColor(purity.levelRaw).opacity(0.14), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                .help("点击展开 ASN / 风险标记 / 出口 IP 明细")
+                            }
+                        }
                         Text(group.displaySubtitle)
-                            .font(.system(size: 10.5))
+                            .font(.system(size: 11.5))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .truncationMode(.tail)
@@ -498,22 +519,26 @@ struct WidgetContentView: View {
                             .controlSize(.mini)
                     } else {
                         Text(group.delayText)
-                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                             .foregroundStyle(group.status.color)
-                            .padding(.horizontal, 7)
+                            .padding(.horizontal, 7.5)
                             .padding(.vertical, 3)
                             .background(group.status.color.opacity(0.14), in: Capsule())
                     }
 
                     Image(systemName: isExpanded ? "chevron.up" : "chevron.right")
-                        .font(.system(size: 9.5, weight: .semibold))
+                        .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(.secondary)
                 }
                 .padding(.horizontal, 10)
-                .padding(.vertical, 8)
+                .padding(.vertical, 8.5)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+
+            if expandedPurityGroup == group.groupName, let purity = appState.purityInfo(for: group) {
+                purityDetailStrip(purity)
+            }
 
             if isExpanded {
                 Divider()
@@ -617,7 +642,7 @@ struct WidgetContentView: View {
                             .foregroundStyle(isSelected ? Color.accentColor : Color.secondary.opacity(0.5))
 
                         Text(candidate)
-                            .font(.system(size: 11, weight: isSelected ? .semibold : .regular))
+                            .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
                             .lineLimit(1)
                             .truncationMode(.tail)
 
@@ -662,21 +687,75 @@ struct WidgetContentView: View {
         let upper = candidate.uppercased()
         if upper == "DIRECT" {
             Text("直连")
-                .font(.system(size: 10, design: .monospaced))
+                .font(.system(size: 11, design: .monospaced))
                 .foregroundStyle(HealthStatus.direct.color)
         } else if upper == "REJECT" || upper == "REJECT-DROP" {
             Text("拦截")
-                .font(.system(size: 10, design: .monospaced))
+                .font(.system(size: 11, design: .monospaced))
                 .foregroundStyle(.secondary)
         } else if let ms = delay, ms > 0 {
             let color = OpenClashClient.evaluateHealth(for: candidate, delayMs: ms).color
             Text("\(ms) ms")
-                .font(.system(size: 10, design: .monospaced))
+                .font(.system(size: 11, design: .monospaced))
                 .foregroundStyle(color)
         } else {
             Text("--")
-                .font(.system(size: 10, design: .monospaced))
+                .font(.system(size: 11, design: .monospaced))
                 .foregroundStyle(.secondary.opacity(0.6))
+        }
+    }
+
+    private func purityDetailStrip(_ purity: IPPurityInfo) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Divider().opacity(0.25)
+            HStack(spacing: 6) {
+                Text("性质：\(purity.ispType.isEmpty ? purity.levelLabel : purity.ispType)")
+                Spacer()
+                Text("风险：\(purity.riskFlags.isEmpty ? "无风险" : purity.riskFlags.joined(separator: "、"))")
+                    .foregroundStyle(purity.riskFlags.isEmpty ? HealthStatus.healthy.color : purityColor(purity.levelRaw))
+            }
+            .font(.system(size: 11, weight: .medium))
+
+            if !purity.asn.isEmpty || !purity.isp.isEmpty {
+                Text("ASN：\(purity.asn.isEmpty ? purity.isp : purity.asn)")
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+
+            HStack(spacing: 8) {
+                Text("出口：\([purity.countryCode, purity.city].filter { !$0.isEmpty }.joined(separator: " ")) · \(purity.ip)")
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer()
+                Button("复制IP") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(purity.ip, forType: .string)
+                    appState.statusBanner = "已复制出口 IP：\(purity.ip)"
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+
+                Button("复测") {
+                    Task { await appState.refreshIPPurity(force: true) }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.bottom, 8)
+    }
+
+    private func purityColor(_ levelRaw: String) -> Color {
+        switch levelRaw {
+        case "clean": return HealthStatus.healthy.color
+        case "hosting": return HealthStatus.slow.color
+        case "risk", "proxy": return HealthStatus.error.color
+        default: return .secondary
         }
     }
 

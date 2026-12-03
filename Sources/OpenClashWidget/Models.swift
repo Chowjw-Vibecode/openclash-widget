@@ -111,6 +111,7 @@ struct AppConfig: Codable, Equatable {
     var priorityKeywords: [String] = []
     var regionOrder: [String] = ["SG", "HK", "US", "JP", "TW"]
     var refreshIntervalSeconds: Int = 10
+    var enableIPPurityCheck: Bool = true
     var lockWidgetPosition: Bool = false
     var widgetFrame: WindowFrameConfig? = nil
     var showDesktopWidget: Bool = false
@@ -125,6 +126,7 @@ struct AppConfig: Codable, Equatable {
         priorityKeywords = try c.decodeIfPresent([String].self, forKey: .priorityKeywords) ?? []
         regionOrder = try c.decodeIfPresent([String].self, forKey: .regionOrder) ?? ["SG", "HK", "US", "JP", "TW"]
         refreshIntervalSeconds = try c.decodeIfPresent(Int.self, forKey: .refreshIntervalSeconds) ?? 10
+        enableIPPurityCheck = try c.decodeIfPresent(Bool.self, forKey: .enableIPPurityCheck) ?? true
         lockWidgetPosition = try c.decodeIfPresent(Bool.self, forKey: .lockWidgetPosition) ?? false
         widgetFrame = try c.decodeIfPresent(WindowFrameConfig.self, forKey: .widgetFrame)
         showDesktopWidget = try c.decodeIfPresent(Bool.self, forKey: .showDesktopWidget) ?? false

@@ -223,19 +223,49 @@ struct OpenClashNativeWidgetView: View {
         }
     }
 
+    private func purityColor(_ levelRaw: String) -> Color {
+        switch levelRaw {
+        case "clean": return Color(red: 0.19, green: 0.82, blue: 0.35)
+        case "hosting": return Color(red: 1.0, green: 0.72, blue: 0.16)
+        case "risk", "proxy": return Color(red: 1.0, green: 0.27, blue: 0.23)
+        default: return .secondary
+        }
+    }
+
+    private func purityPill(_ purity: IPPurityInfo) -> some View {
+        let c = purityColor(purity.levelRaw)
+        return Text(purity.shortBadgeText)
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(isFullColor ? c : .primary)
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1.5)
+            .background(
+                isFullColor ? c.opacity(0.15) : Color.primary.opacity(0.10),
+                in: Capsule()
+            )
+            .overlay(
+                Capsule().stroke(isFullColor ? Color.clear : Color.primary.opacity(0.28), lineWidth: 0.65)
+            )
+    }
+
     private func mediumGroupRow(_ group: WidgetRuleItem) -> some View {
         let color = statusColor(group.statusRaw)
         return Link(destination: SharedSnapshotStore.openGroupURL(group: group.groupName)) {
-            HStack(spacing: 6) {
-                statusIndicator(raw: group.statusRaw, size: 10)
+            HStack(spacing: 4.5) {
+                statusIndicator(raw: group.statusRaw, size: 10.5)
 
                 Text(group.groupName)
-                    .font(.system(size: 11.5, weight: .semibold))
+                    .font(.system(size: 12.5, weight: .semibold))
                     .lineLimit(1)
-                    .frame(width: 82, alignment: .leading)
+                    .fixedSize(horizontal: true, vertical: false)
+
+                if let purity = group.ipPurity {
+                    purityPill(purity)
+                }
 
                 Text(group.displaySubtitle)
-                    .font(.system(size: 10.5, weight: .medium))
+                    .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(secondaryTextColor)
                     .lineLimit(1)
                     .truncationMode(.tail)
@@ -265,12 +295,16 @@ struct OpenClashNativeWidgetView: View {
                     statusIndicator(raw: group.statusRaw, size: 10.5)
 
                     Text(group.groupName)
-                        .font(.system(size: 12, weight: .bold))
+                        .font(.system(size: 13, weight: .bold))
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
 
+                    if let purity = group.ipPurity {
+                        purityPill(purity)
+                    }
+
                     Text("· \(group.displaySubtitle)")
-                        .font(.system(size: 10.5, weight: .medium))
+                        .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(secondaryTextColor)
                         .lineLimit(1)
                         .truncationMode(.tail)
@@ -289,10 +323,10 @@ struct OpenClashNativeWidgetView: View {
                             HStack(spacing: 3) {
                                 if isSelected && !isFullColor {
                                     Image(systemName: "checkmark")
-                                        .font(.system(size: 8.5, weight: .bold))
+                                        .font(.system(size: 9, weight: .bold))
                                 }
                                 Text(candidate)
-                                    .font(.system(size: 10, weight: isSelected ? .bold : .medium))
+                                    .font(.system(size: 11, weight: isSelected ? .bold : .medium))
                                     .lineLimit(1)
                                     .truncationMode(.tail)
                             }
@@ -355,7 +389,7 @@ struct OpenClashNativeWidgetView: View {
                     .font(.system(size: 8.5, weight: .heavy))
             }
             Text(text)
-                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                .font(.system(size: 11, weight: .bold, design: .monospaced))
         }
         .foregroundStyle(isFullColor ? color : .primary)
         .fixedSize(horizontal: true, vertical: false)

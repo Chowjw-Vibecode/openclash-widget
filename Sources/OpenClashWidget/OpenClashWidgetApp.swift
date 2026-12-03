@@ -132,7 +132,7 @@ final class OpenClashWidgetAppDelegate: NSObject, NSApplicationDelegate, NSPopov
         popover = NSPopover()
         popover.behavior = .transient
         popover.animates = true
-        popover.contentSize = NSSize(width: 360, height: 500)
+        popover.contentSize = NSSize(width: 376, height: 520)
         popover.delegate = self
     }
 
@@ -148,7 +148,7 @@ final class OpenClashWidgetAppDelegate: NSObject, NSApplicationDelegate, NSPopov
                 }
             )
         )
-        hosting.preferredContentSize = NSSize(width: 360, height: 500)
+        hosting.preferredContentSize = NSSize(width: 376, height: 520)
         hosting.sizingOptions = []
         popover.contentViewController = hosting
     }

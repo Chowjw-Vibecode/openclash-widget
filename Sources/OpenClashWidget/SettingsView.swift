@@ -420,6 +420,21 @@ struct SettingsView: View {
             ))
             .toggleStyle(.checkbox)
 
+            Toggle("IP 纯净度", isOn: Binding(
+                get: { appState.config.enableIPPurityCheck },
+                set: { val in
+                    appState.config.enableIPPurityCheck = val
+                    appState.saveConfig()
+                    if val {
+                        Task { await appState.refreshIPPurity(force: true) }
+                    } else {
+                        appState.publishWidgetSnapshot()
+                    }
+                }
+            ))
+            .toggleStyle(.checkbox)
+            .help("每 5 分钟自动探测当前默认出口 IP 纯净度（纯净/机房/代理标记）")
+
             Toggle("额外悬浮窗", isOn: Binding(
                 get: { appState.config.showDesktopWidget },
                 set: { val in

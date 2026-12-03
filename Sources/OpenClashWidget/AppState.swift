@@ -12,6 +12,8 @@ final class AppState: ObservableObject {
     @Published var kernelVersion: String? = nil
     @Published var currentMode: String = "rule" // "rule" | "global" | "direct"
     @Published var isSwitchingMode: Bool = false
+    @Published var leafPurityMap: [String: IPPurityInfo] = [:]
+    @Published var isProbingPurity: Bool = false
     @Published var allProxies: [String: ProxyNodeInfo] = [:]
     @Published var orderedGroups: [String] = []
     @Published var displayedGroups: [RuleGroupDisplay] = []
@@ -33,9 +35,11 @@ final class AppState: ObservableObject {
 
     let client = OpenClashClient()
     let networkMonitor = SystemNetworkMonitor()
+    let purityChecker = IPPurityChecker()
     private var pollTask: Task<Void, Never>?
     private var previousDNSMissing: Bool = false
     private var lastFullDiagAt: Date = .distantPast
+    private var lastPurityCheckAt: Date = .distantPast
     private var lastPublishedSnapshot: WidgetSnapshot? = nil
 
     init() {
@@ -471,6 +475,18 @@ final class AppState: ObservableObject {
             self.displayedGroups = items
             self.overallStatus = anyProxyTested ? worstStatus : .healthy
             self.lastUpdated = Date()
+
+            // 若当前正展开某个分流组，同步更新展开列表里当前选中项的延迟，保证上下 100% 一致
+            if let exp = expandedGroupName,
+               let expGroup = items.first(where: { $0.groupName == exp }),
+               let liveDelay = expGroup.delayMs {
+                self.candidateDelays[expGroup.selectedChild] = liveDelay
+            }
+
+            // 长周期（每 5 分钟）或首次启动时自动探测各策略组底层节点的出口 IP 纯净度
+            if config.enableIPPurityCheck && (leafPurityMap.isEmpty || Date().timeIntervalSince(lastPurityCheckAt) >= 300) {
+                Task { await refreshIPPurity(force: false) }
+            }
         } catch {
             self.kernelVersion = nil
             self.lastError = error.localizedDescription
@@ -503,7 +519,8 @@ final class AppState: ObservableObject {
                 isNested: g.isNested,
                 delayMs: g.delayMs,
                 statusRaw: g.status.rawValue,
-                quickCandidates: quick
+                quickCandidates: quick,
+                ipPurity: config.enableIPPurityCheck ? purityInfo(for: g) : nil
             )
         }
 
@@ -520,10 +537,60 @@ final class AppState: ObservableObject {
             diagSeverityRaw: severityRaw,
             hasDNSMissing: diagnostics.hasDNSMissing,
             issues: diagnostics.issues,
-            groups: widgetGroups
+            groups: widgetGroups,
+            ipPurity: nil
         )
         SharedSnapshotStore.save(snapshot)
         WidgetCenter.shared.reloadAllTimelines()
+    }
+
+    func purityInfo(for group: RuleGroupDisplay) -> IPPurityInfo? {
+        guard config.enableIPPurityCheck else { return nil }
+        let upper = group.resolvedLeaf.uppercased()
+        if upper == "DIRECT" || upper == "REJECT" || upper == "REJECT-DROP" || upper == "PASS" {
+            return nil
+        }
+        return leafPurityMap[group.resolvedLeaf]
+    }
+
+    func refreshIPPurity(force: Bool = false) async {
+        guard config.enableIPPurityCheck || force else { return }
+        if isProbingPurity { return }
+        if !force && Date().timeIntervalSince(lastPurityCheckAt) < 25 { return }
+        isProbingPurity = true
+        defer { isProbingPurity = false }
+
+        var updated = force ? [:] : leafPurityMap
+        let groupsSnapshot = displayedGroups
+
+        // 1. 探测默认策略出口并绑定到其最终底层节点
+        if let defGroup = groupsSnapshot.first(where: { IPPurityChecker.isDefaultLikeGroup($0.groupName) }) ?? groupsSnapshot.first {
+            let upper = defGroup.resolvedLeaf.uppercased()
+            if upper != "DIRECT" && upper != "REJECT" && upper != "REJECT-DROP" {
+                if let info = await purityChecker.probeDefault() {
+                    updated[defGroup.resolvedLeaf] = info
+                }
+            }
+        }
+
+        // 2. 对带有专属分流探针的策略组（如 AI / Discord 等），独立探测其真实落地 IP 并按底层节点缓存
+        for group in groupsSnapshot {
+            let leaf = group.resolvedLeaf
+            let upper = leaf.uppercased()
+            if upper == "DIRECT" || upper == "REJECT" || upper == "REJECT-DROP" { continue }
+            if updated[leaf] != nil { continue }
+            if !IPPurityChecker.traceURLs(for: group.groupName).isEmpty {
+                if let info = await purityChecker.probeForGroup(group.groupName) {
+                    updated[leaf] = info
+                }
+            }
+        }
+
+        if !updated.isEmpty {
+            self.leafPurityMap = updated
+            self.lastPurityCheckAt = Date()
+            publishWidgetSnapshot()
+        }
     }
 
     // MARK: - 展开切换与候选测速
@@ -534,7 +601,7 @@ final class AppState: ObservableObject {
             return
         }
         expandedGroupName = groupName
-        // 不自动批量测速，先直接读取 OpenClash 已有历史延迟；仅在用户手动点「测速」时发起批量测速
+        // 不自动批量测速，先读取 OpenClash 历史延迟；但当前选中项优先对齐顶部卡片的最新实时延迟，避免上下数值分裂
         if let groupInfo = allProxies[groupName] {
             var cached: [String: Int?] = [:]
             for c in groupInfo.all.prefix(40) {
@@ -544,6 +611,10 @@ final class AppState: ObservableObject {
                 } else {
                     cached[c] = allProxies[c]?.lastDelay
                 }
+            }
+            if let currentGroup = displayedGroups.first(where: { $0.groupName == groupName }),
+               let liveDelay = currentGroup.delayMs {
+                cached[currentGroup.selectedChild] = liveDelay
             }
             self.candidateDelays = cached
         }
@@ -592,6 +663,26 @@ final class AppState: ObservableObject {
             mapped[c] = delays[leaf] ?? nil
         }
         self.candidateDelays = mapped
+
+        // 将手动测速结果同步回顶部卡片、菜单栏状态灯与桌面小组件，保持上下 100% 一致
+        if let gIdx = displayedGroups.firstIndex(where: { $0.groupName == groupName }) {
+            let old = displayedGroups[gIdx]
+            if let freshDelay = mapped[old.selectedChild] {
+                let newStatus = OpenClashClient.evaluateHealth(for: old.resolvedLeaf, delayMs: freshDelay)
+                displayedGroups[gIdx] = RuleGroupDisplay(
+                    groupName: old.groupName,
+                    selectedChild: old.selectedChild,
+                    resolvedLeaf: old.resolvedLeaf,
+                    isNested: old.isNested,
+                    delayMs: freshDelay,
+                    status: newStatus,
+                    candidates: old.candidates,
+                    groupType: old.groupType
+                )
+                recomputeStatusBarIndicator()
+                publishWidgetSnapshot()
+            }
+        }
     }
 
     func hasCustomOrder(for groupName: String) -> Bool {
@@ -731,6 +822,12 @@ final class AppState: ObservableObject {
                 self.expandedGroupName = nil
                 self.switchingGroupName = nil
                 await self.refreshAll(reason: "切换节点")
+                if self.config.enableIPPurityCheck {
+                    Task {
+                        try? await Task.sleep(nanoseconds: 1_200_000_000)
+                        await self.refreshIPPurity(force: true)
+                    }
+                }
             } catch {
                 self.switchingGroupName = nil
                 self.statusBanner = "切换失败：\(error.localizedDescription)"
