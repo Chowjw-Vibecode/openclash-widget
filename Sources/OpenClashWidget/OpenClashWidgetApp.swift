@@ -6,6 +6,7 @@ import SwiftUI
 @MainActor
 final class OpenClashWidgetAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDelegate {
     private let appState = AppState()
+    private let updateManager = UpdateManager()
     private var statusItem: NSStatusItem!
     private var popover: NSPopover!
     private var widgetController: DesktopWidgetWindowController?
@@ -381,6 +382,7 @@ final class OpenClashWidgetAppDelegate: NSObject, NSApplicationDelegate, NSPopov
         menu.addItem(dotsRoot)
 
         menu.addItem(.separator())
+        menu.addItem(NSMenuItem(title: "检查更新...", action: #selector(menuCheckUpdates), keyEquivalent: "u"))
         menu.addItem(NSMenuItem(title: "设置...", action: #selector(menuOpenSettings), keyEquivalent: ","))
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "退出 OpenClashWidget", action: #selector(menuQuit), keyEquivalent: "q"))
@@ -410,6 +412,10 @@ final class OpenClashWidgetAppDelegate: NSObject, NSApplicationDelegate, NSPopov
         appState.openDashboardInBrowser()
     }
 
+    @objc private func menuCheckUpdates() {
+        Task { await updateManager.checkForUpdates(presentAlertIfManual: true) }
+    }
+
     @objc private func menuOpenSettings() {
         openSettingsWindow()
     }
@@ -427,7 +433,7 @@ final class OpenClashWidgetAppDelegate: NSObject, NSApplicationDelegate, NSPopov
             return
         }
 
-        let hosting = NSHostingController(rootView: SettingsView(appState: appState))
+        let hosting = NSHostingController(rootView: SettingsView(appState: appState, updateManager: updateManager))
         let win = NSWindow(contentViewController: hosting)
         win.title = "OpenClashWidget 设置"
         win.styleMask = [.titled, .closable, .miniaturizable]

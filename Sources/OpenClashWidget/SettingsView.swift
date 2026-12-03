@@ -28,6 +28,7 @@ struct RegionReorderDropDelegate: DropDelegate {
 
 struct SettingsView: View {
     @ObservedObject var appState: AppState
+    @ObservedObject var updateManager: UpdateManager
 
     @State private var selectedLocation: String = ""
     @State private var enabled: Bool = true
@@ -447,9 +448,27 @@ struct SettingsView: View {
 
             Spacer()
 
-            Text("桌面右键「编辑小组件」搜索 OpenClash")
-                .font(.system(size: 10.5))
-                .foregroundStyle(.secondary)
+            if let update = updateManager.availableUpdate {
+                Button("升级到 v\(update.version)") {
+                    Task { await updateManager.downloadAndInstall(update) }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(updateManager.isInstalling)
+            } else {
+                Button {
+                    Task { await updateManager.checkForUpdates(presentAlertIfManual: false) }
+                } label: {
+                    if updateManager.isChecking {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Text("检查更新 (v\(updateManager.currentVersion))")
+                    }
+                }
+                .controlSize(.small)
+                .disabled(updateManager.isChecking)
+                .help(updateManager.statusMessage ?? "仅手动点击时请求 GitHub Releases 检查更新")
+            }
         }
     }
 

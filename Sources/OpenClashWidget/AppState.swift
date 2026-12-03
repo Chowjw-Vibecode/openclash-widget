@@ -84,28 +84,59 @@ final class AppState: ObservableObject {
         config.profiles[locationName] ?? LocationProfile.defaultProfile(for: locationName)
     }
 
-    func resolveAPIBaseURL(for profile: LocationProfile, diag: NetworkDiagnostics) -> String? {
+    func resolveAPICandidates(for profile: LocationProfile, diag: NetworkDiagnostics) -> [String] {
         let manual = profile.apiBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         if !profile.autoDiscoverAPI {
-            return manual.isEmpty ? nil : manual
+            return manual.isEmpty ? [] : [manual]
         }
-        // 自动模式：优先取当前生效 DNS 中的内网 IPv4，其次取当前默认网关 IPv4
-        if let dnsIP = diag.globalDNSServers.first(where: { Self.isPrivateIPv4($0) }) {
-            return "http://\(dnsIP):\(profile.apiPort)"
+
+        var ips: [String] = []
+        func appendIfValid(_ ip: String?) {
+            guard let ip, Self.isRoutableLANIPv4(ip), !ips.contains(ip) else { return }
+            ips.append(ip)
         }
-        if let gw = diag.defaultGateway, Self.isPrivateIPv4(gw) {
-            return "http://\(gw):\(profile.apiPort)"
+
+        // 1. 系统默认网关与活跃物理网卡 Router（主路由/单软路由最直接，且抗 Tailscale MagicDNS 干扰）
+        appendIfValid(diag.defaultGateway)
+        if let defIface = diag.interfaces.first(where: { $0.isDefaultRouteInterface }) {
+            appendIfValid(defIface.router)
+            for dns in defIface.effectiveDNS { appendIfValid(dns) }
+            for dns in defIface.manualDNS { appendIfValid(dns) }
         }
-        return manual.isEmpty ? nil : manual
+        for iface in diag.activeInterfaces {
+            appendIfValid(iface.router)
+            for dns in iface.effectiveDNS { appendIfValid(dns) }
+            for dns in iface.manualDNS { appendIfValid(dns) }
+        }
+        // 2. 全局非虚拟局域网 DNS（兼容主路由当网关、旁路由仅作 DNS 的拓扑）
+        for dns in diag.globalDNSServers {
+            appendIfValid(dns)
+        }
+
+        var urls = ips.map { "http://\($0):\(profile.apiPort)" }
+        if !manual.isEmpty && !urls.contains(manual) {
+            urls.append(manual)
+        }
+        return urls
     }
 
-    static func isPrivateIPv4(_ ip: String) -> Bool {
+    func resolveAPIBaseURL(for profile: LocationProfile, diag: NetworkDiagnostics) -> String? {
+        // 如果之前已经成功命中过且仍在当前候选中，优先沿用
+        let candidates = resolveAPICandidates(for: profile, diag: diag)
+        if let current = resolvedAPIURL, candidates.contains(current) {
+            return current
+        }
+        return candidates.first
+    }
+
+    /// 排除 Tailscale MagicDNS (100.100.100.100) 与 Fake-IP (198.18.0.0/15)，仅接受真实局域网内网 IPv4
+    static func isRoutableLANIPv4(_ ip: String) -> Bool {
+        if ip == "100.100.100.100" { return false }
         let parts = ip.split(separator: ".").compactMap { Int($0) }
         guard parts.count == 4 else { return false }
         if parts[0] == 10 { return true }
         if parts[0] == 192 && parts[1] == 168 { return true }
         if parts[0] == 172 && (16...31).contains(parts[1]) { return true }
-        if parts[0] == 100 && (64...127).contains(parts[1]) { return true } // CGNAT / Tailscale
         return false
     }
 
@@ -304,12 +335,11 @@ final class AppState: ObservableObject {
         }
         previousDNSMissing = diag.hasDNSMissing
 
-        // 2. 确定当前生效的配置档案和自动发现的 API 地址
+        // 2. 确定当前生效的配置档案和自动发现的 API 地址（多候选自动回退，兼容 Tailscale / 旁路由）
         let profile = activeProfile
-        let resolvedURL = resolveAPIBaseURL(for: profile, diag: diag)
-        self.resolvedAPIURL = resolvedURL
-
-        guard profile.enabled, let baseURL = resolvedURL, !baseURL.isEmpty else {
+        let candidates = resolveAPICandidates(for: profile, diag: diag)
+        guard profile.enabled, !candidates.isEmpty else {
+            self.resolvedAPIURL = nil
             self.kernelVersion = nil
             self.displayedGroups = []
             self.overallStatus = .standby
@@ -318,13 +348,54 @@ final class AppState: ObservableObject {
             return
         }
 
-        // 3. 查询 OpenClash API
         let secret = KeychainStore.loadSecret(for: profile.locationName)
+        var baseURL = resolveAPIBaseURL(for: profile, diag: diag) ?? candidates[0]
+        var detectedVersion: String? = nil
+
+        // 若有多个候选 IP 且尚未确定可用地址，或当前地址连不上时，自动尝试其他候选
+        if candidates.count > 1 {
+            let orderedTry = [baseURL] + candidates.filter { $0 != baseURL }
+            var lastErr: Error? = nil
+            for candidateURL in orderedTry {
+                do {
+                    let ver = try await client.fetchVersion(baseURL: candidateURL, secret: secret)
+                    baseURL = candidateURL
+                    detectedVersion = ver
+                    lastErr = nil
+                    break
+                } catch OpenClashAPIError.httpError(401, _) {
+                    // 401 说明端口和地址已精准命中 OpenClash，只是 Secret 不对，立刻锁定该地址
+                    baseURL = candidateURL
+                    lastErr = OpenClashAPIError.httpError(401, "")
+                    break
+                } catch {
+                    lastErr = error
+                }
+            }
+            if detectedVersion == nil, let err = lastErr {
+                self.resolvedAPIURL = baseURL
+                self.kernelVersion = nil
+                self.lastError = err.localizedDescription
+                self.overallStatus = .offline
+                self.lastUpdated = Date()
+                return
+            }
+        }
+
+        let finalBaseURL = baseURL
+        self.resolvedAPIURL = finalBaseURL
+
+        // 3. 查询 OpenClash API
         do {
-            async let verTask = client.fetchVersion(baseURL: baseURL, secret: secret)
-            async let modeTask = client.fetchMode(baseURL: baseURL, secret: secret)
-            async let proxiesTask = client.fetchProxies(baseURL: baseURL, secret: secret)
-            let (ver, mode, proxiesResult) = try await (verTask, modeTask, proxiesTask)
+            let ver: String
+            if let already = detectedVersion {
+                ver = already
+            } else {
+                ver = try await client.fetchVersion(baseURL: finalBaseURL, secret: secret)
+            }
+            async let modeTask = client.fetchMode(baseURL: finalBaseURL, secret: secret)
+            async let proxiesTask = client.fetchProxies(baseURL: finalBaseURL, secret: secret)
+            let (mode, proxiesResult) = try await (modeTask, proxiesTask)
 
             self.kernelVersion = ver
             self.currentMode = mode
@@ -355,7 +426,7 @@ final class AppState: ObservableObject {
 
             let delays = await client.testDelays(
                 nodeNames: targetsToTest,
-                baseURL: baseURL,
+                baseURL: finalBaseURL,
                 secret: secret,
                 testURL: profile.testURL,
                 timeoutMs: 3000
