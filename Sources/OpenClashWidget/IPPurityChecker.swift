@@ -13,21 +13,23 @@ final class IPPurityChecker {
         self.session = URLSession(configuration: config)
     }
 
-    /// 探测当前默认出口（命中 ip-api.com / ipwho.is / Cloudflare trace 的默认分流规则）
+    /// 探测当前默认出口（命中默认海外代理规则；若某探测源意外走 CN 直连则自动跳过，防止错挂到海外节点）
     func probeDefault() async -> IPPurityInfo? {
-        if let primary = await queryIPAPI(ip: nil) {
+        if let primary = await queryIPAPI(ip: nil), primary.countryCode.uppercased() != "CN" {
             return await enrichWithIPAPIIs(base: primary)
         }
-        if let fallback = await probeIPWhoIs(ip: nil) {
+        if let fallback = await probeIPWhoIs(ip: nil), fallback.countryCode.uppercased() != "CN" {
             return await enrichWithIPAPIIs(base: fallback)
         }
-        // 第三兜底：通过 Cloudflare 1.1.1.1/cdn-cgi/trace 拿默认出口 IP，再查归属与风险
-        if let exitIP = await fetchTraceIP(urlString: "https://1.1.1.1/cdn-cgi/trace") {
-            if let info = await queryIPAPI(ip: exitIP) {
-                return await enrichWithIPAPIIs(base: info)
-            }
-            if let info = await probeIPWhoIs(ip: exitIP) {
-                return await enrichWithIPAPIIs(base: info)
+        // 第三/四兜底：使用必然命中海外代理规则的 Cloudflare 域名（不用 1.1.1.1，避免走 DIRECT 直连）
+        for traceURL in ["https://www.cloudflare.com/cdn-cgi/trace", "https://dash.cloudflare.com/cdn-cgi/trace"] {
+            if let exitIP = await fetchTraceIP(urlString: traceURL) {
+                if let info = await queryIPAPI(ip: exitIP), info.countryCode.uppercased() != "CN" {
+                    return await enrichWithIPAPIIs(base: info)
+                }
+                if let info = await probeIPWhoIs(ip: exitIP), info.countryCode.uppercased() != "CN" {
+                    return await enrichWithIPAPIIs(base: info)
+                }
             }
         }
         return nil
@@ -39,10 +41,10 @@ final class IPPurityChecker {
         guard !urls.isEmpty else { return nil }
         for urlStr in urls {
             if let exitIP = await fetchTraceIP(urlString: urlStr) {
-                if let info = await queryIPAPI(ip: exitIP) {
+                if let info = await queryIPAPI(ip: exitIP), info.countryCode.uppercased() != "CN" {
                     return await enrichWithIPAPIIs(base: info)
                 }
-                if let fallback = await probeIPWhoIs(ip: exitIP) {
+                if let fallback = await probeIPWhoIs(ip: exitIP), fallback.countryCode.uppercased() != "CN" {
                     return await enrichWithIPAPIIs(base: fallback)
                 }
             }
@@ -62,7 +64,7 @@ final class IPPurityChecker {
             return ["https://discord.com/cdn-cgi/trace"]
         }
         if lower.contains("cloudflare") || lower.contains("cdn") {
-            return ["https://1.1.1.1/cdn-cgi/trace"]
+            return ["https://www.cloudflare.com/cdn-cgi/trace"]
         }
         return []
     }
