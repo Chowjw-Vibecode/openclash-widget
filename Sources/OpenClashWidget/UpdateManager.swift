@@ -1,5 +1,7 @@
 import AppKit
+import CryptoKit
 import Foundation
+import SharedKit
 
 struct ReleaseUpdateInfo: Equatable {
     let version: String
@@ -7,6 +9,7 @@ struct ReleaseUpdateInfo: Equatable {
     let releaseNotes: String
     let htmlURL: URL
     let downloadURL: URL?
+    let expectedSHA256: String?
 }
 
 @MainActor
@@ -17,9 +20,24 @@ final class UpdateManager: ObservableObject {
     @Published var statusMessage: String? = nil
 
     private let repoSlug = "Chowjw-Vibecode/openclash-widget"
+    private let expectedBundleID = "io.github.openclashwidget"
+    private let trustedHosts: Set<String> = [
+        "github.com",
+        "api.github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com"
+    ]
 
     var currentVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.2.3"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.2.6"
+    }
+
+    private func isTrustedGitHubURL(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased() else {
+            return false
+        }
+        return trustedHosts.contains(host)
     }
 
     func checkForUpdates(presentAlertIfManual: Bool = false) async {
@@ -29,7 +47,6 @@ final class UpdateManager: ObservableObject {
         defer { isChecking = false }
 
         do {
-            // 优先走网页 /releases/latest 302 重定向获取最新 tag，彻底避开共享出口 IP 触发 api.github.com 403 限流
             let latestTag = try await fetchLatestTagViaWebRedirect()
             let remoteVersion = latestTag.hasPrefix("v") ? String(latestTag.dropFirst()) : latestTag
             let htmlURL = URL(string: "https://github.com/\(repoSlug)/releases/tag/\(latestTag)")!
@@ -39,19 +56,29 @@ final class UpdateManager: ObservableObject {
             arch = "x86_64"
             #endif
             let defaultZipURL = URL(string: "https://github.com/\(repoSlug)/releases/download/\(latestTag)/OpenClashWidget-\(remoteVersion)-macos-\(arch).zip")
+            let defaultSHAURL = URL(string: "https://github.com/\(repoSlug)/releases/download/\(latestTag)/OpenClashWidget-\(remoteVersion)-macos-\(arch).zip.sha256")
 
-            // 尝试顺手拉取更新日志（若 api.github.com 限流 403 则自动忽略，不影响升级）
-            let (apiNotes, apiZipURL) = await fetchOptionalReleaseDetails()
-            let finalZipURL = apiZipURL ?? defaultZipURL
+            let (apiNotes, apiZipURL, apiDigest) = await fetchOptionalReleaseDetails()
+            let finalZipURL: URL?
+            if let apiZipURL, isTrustedGitHubURL(apiZipURL) {
+                finalZipURL = apiZipURL
+            } else {
+                finalZipURL = defaultZipURL
+            }
+            var expectedSHA = apiDigest
+            if expectedSHA == nil, let shaURL = defaultSHAURL {
+                expectedSHA = await fetchOptionalSHA256(from: shaURL)
+            }
             let notes = apiNotes.isEmpty ? "可在 GitHub Release 页面查看详细更新日志。" : apiNotes
 
-            if Self.isVersion(remoteVersion, newerThan: currentVersion) {
+            if VersionCompare.isNewer(remoteVersion, than: currentVersion) {
                 let info = ReleaseUpdateInfo(
                     version: remoteVersion,
                     tagName: latestTag,
                     releaseNotes: notes,
                     htmlURL: htmlURL,
-                    downloadURL: finalZipURL
+                    downloadURL: finalZipURL,
+                    expectedSHA256: expectedSHA
                 )
                 self.availableUpdate = info
                 self.statusMessage = "发现新版本 v\(remoteVersion)（当前 v\(currentVersion)）"
@@ -77,7 +104,6 @@ final class UpdateManager: ObservableObject {
         }
     }
 
-    /// 通过 github.com/<repo>/releases/latest 的重定向最终 URL 提取最新 tag（免 API 限流）
     private func fetchLatestTagViaWebRedirect() async throws -> String {
         guard let url = URL(string: "https://github.com/\(repoSlug)/releases/latest") else {
             throw URLError(.badURL)
@@ -88,19 +114,20 @@ final class UpdateManager: ObservableObject {
 
         let (_, response) = try await URLSession.shared.data(for: req)
         if let finalURL = response.url,
-           finalURL.path.contains("/releases/tag/") {
+           finalURL.scheme?.lowercased() == "https",
+           finalURL.host?.lowercased() == "github.com",
+           finalURL.path.hasPrefix("/\(repoSlug)/releases/tag/") {
             let tag = finalURL.lastPathComponent
             if !tag.isEmpty && tag != "latest" {
                 return tag
             }
         }
-        throw NSError(domain: "UpdateManager", code: -1, userInfo: [NSLocalizedDescriptionKey: "未能从 GitHub 解析到最新版本号"])
+        throw NSError(domain: "UpdateManager", code: -1, userInfo: [NSLocalizedDescriptionKey: "未能从 GitHub 解析到受信任的最新版本号"])
     }
 
-    /// 可选补充：从 GitHub API 获取 Release 说明与精确资产链接（403 限流时静默返回空）
-    private func fetchOptionalReleaseDetails() async -> (notes: String, zipURL: URL?) {
+    private func fetchOptionalReleaseDetails() async -> (notes: String, zipURL: URL?, sha256: String?) {
         guard let url = URL(string: "https://api.github.com/repos/\(repoSlug)/releases/latest") else {
-            return ("", nil)
+            return ("", nil, nil)
         }
         var req = URLRequest(url: url, timeoutInterval: 5)
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
@@ -110,7 +137,7 @@ final class UpdateManager: ObservableObject {
             let (data, response) = try await URLSession.shared.data(for: req)
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                return ("", nil)
+                return ("", nil, nil)
             }
             let body = (json["body"] as? String) ?? ""
             var arch = "arm64"
@@ -118,20 +145,46 @@ final class UpdateManager: ObservableObject {
             arch = "x86_64"
             #endif
             var zipURL: URL? = nil
+            var digestHex: String? = nil
             if let assets = json["assets"] as? [[String: Any]] {
                 for asset in assets {
                     if let name = asset["name"] as? String,
                        name.hasSuffix(".zip"),
                        name.contains(arch),
-                       let dl = asset["browser_download_url"] as? String {
-                        zipURL = URL(string: dl)
+                       let dl = asset["browser_download_url"] as? String,
+                       let parsedURL = URL(string: dl),
+                       isTrustedGitHubURL(parsedURL) {
+                        zipURL = parsedURL
+                        if let rawDigest = asset["digest"] as? String,
+                           rawDigest.lowercased().hasPrefix("sha256:") {
+                            let hex = String(rawDigest.dropFirst(7)).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                            if hex.count == 64 { digestHex = hex }
+                        }
                         break
                     }
                 }
             }
-            return (body, zipURL)
+            return (body, zipURL, digestHex)
         } catch {
-            return ("", nil)
+            return ("", nil, nil)
+        }
+    }
+
+    private func fetchOptionalSHA256(from url: URL) async -> String? {
+        guard isTrustedGitHubURL(url) else { return nil }
+        var req = URLRequest(url: url, timeoutInterval: 5)
+        req.setValue("OpenClashWidget/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                  let text = String(data: data, encoding: .utf8) else {
+                return nil
+            }
+            let firstToken = text.split(whereSeparator: { $0.isWhitespace }).first.map(String.init)?.lowercased() ?? ""
+            guard firstToken.count == 64, firstToken.allSatisfy({ $0.isHexDigit }) else { return nil }
+            return firstToken
+        } catch {
+            return nil
         }
     }
 
@@ -174,8 +227,27 @@ final class UpdateManager: ObservableObject {
         }
     }
 
+    private static func shellSingleQuote(_ s: String) -> String {
+        "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private static func runSync(_ launchPath: String, _ args: [String]) -> Int32 {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: launchPath)
+        p.arguments = args
+        p.standardOutput = Pipe()
+        p.standardError = Pipe()
+        do {
+            try p.run()
+            p.waitUntilExit()
+            return p.terminationStatus
+        } catch {
+            return -1
+        }
+    }
+
     func downloadAndInstall(_ info: ReleaseUpdateInfo) async {
-        guard let dlURL = info.downloadURL else {
+        guard let dlURL = info.downloadURL, isTrustedGitHubURL(dlURL) else {
             NSWorkspace.shared.open(info.htmlURL)
             return
         }
@@ -185,45 +257,86 @@ final class UpdateManager: ObservableObject {
 
         do {
             let (tempFile, response) = try await URLSession.shared.download(from: dlURL)
-            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            guard let http = response as? HTTPURLResponse,
+                  (200...299).contains(http.statusCode),
+                  let finalURL = http.url,
+                  isTrustedGitHubURL(finalURL) else {
                 isInstalling = false
-                statusMessage = "下载失败，请前往 GitHub 手动下载"
-                presentInfoAlert(title: "下载更新失败", message: "未能下载预编译包，请前往 GitHub Release 页面手动下载。")
+                statusMessage = "下载失败或来源不受信任，请前往 GitHub 手动下载"
+                presentInfoAlert(title: "下载更新失败", message: "未能从受信任的 GitHub 地址下载预编译包，请前往 Release 页面手动下载。")
                 return
             }
 
-            let workDir = URL(fileURLWithPath: "/tmp/OpenClashWidgetSelfUpdate", isDirectory: true)
-            try? FileManager.default.removeItem(at: workDir)
-            try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+            // 1. 若 Release 附带 SHA-256 摘要，强制核验下载包完整性
+            let zipData = try Data(contentsOf: tempFile)
+            if let expected = info.expectedSHA256 {
+                let actual = SHA256.hash(data: zipData).map { String(format: "%02x", $0) }.joined()
+                guard actual == expected.lowercased() else {
+                    try? FileManager.default.removeItem(at: tempFile)
+                    isInstalling = false
+                    statusMessage = "安装包 SHA-256 校验失败"
+                    presentInfoAlert(title: "安全校验失败", message: "下载的安装包 SHA-256 与 GitHub Release 摘要不一致，已中止安装。")
+                    return
+                }
+            }
+
+            // 2. 在当前用户私有 0700 临时目录中解压并校验，彻底消除 /tmp 全局竞态劫持
+            let workDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("OpenClashWidgetUpdate-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(
+                at: workDir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
 
             let zipPath = workDir.appendingPathComponent("update.zip")
             try FileManager.default.moveItem(at: tempFile, to: zipPath)
 
-            statusMessage = "正在解压并安装 v\(info.version)..."
+            statusMessage = "正在解压并校验 v\(info.version)..."
+            let unpackDir = workDir.appendingPathComponent("unpacked", isDirectory: true)
+            let dittoStatus = Self.runSync("/usr/bin/ditto", ["-x", "-k", zipPath.path, unpackDir.path])
+            let appSrc = unpackDir.appendingPathComponent("OpenClashWidget.app", isDirectory: true)
+            guard dittoStatus == 0, FileManager.default.fileExists(atPath: appSrc.path) else {
+                try? FileManager.default.removeItem(at: workDir)
+                throw NSError(domain: "UpdateManager", code: -2, userInfo: [NSLocalizedDescriptionKey: "解压安装包失败"])
+            }
+
+            // 3. 校验 Bundle ID 与代码签名完整性
+            let plistURL = appSrc.appendingPathComponent("Contents/Info.plist")
+            guard let plistData = try? Data(contentsOf: plistURL),
+                  let plist = try? PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any],
+                  (plist["CFBundleIdentifier"] as? String) == expectedBundleID else {
+                try? FileManager.default.removeItem(at: workDir)
+                throw NSError(domain: "UpdateManager", code: -3, userInfo: [NSLocalizedDescriptionKey: "安装包 Bundle Identifier 校验不通过"])
+            }
+            let signStatus = Self.runSync("/usr/bin/codesign", ["--verify", "--deep", "--strict", appSrc.path])
+            guard signStatus == 0 else {
+                try? FileManager.default.removeItem(at: workDir)
+                throw NSError(domain: "UpdateManager", code: -4, userInfo: [NSLocalizedDescriptionKey: "安装包代码签名完整性校验失败"])
+            }
+
+            // 4. 所有校验通过后，由私有目录脚本完成原子替换与小组件重注册
             let scriptPath = workDir.appendingPathComponent("apply_update.sh")
+            let qWorkDir = Self.shellSingleQuote(workDir.path)
+            let qAppSrc = Self.shellSingleQuote(appSrc.path)
             let script = """
             #!/usr/bin/env bash
             set -e
-            sleep 1
-            UNPACK="\(workDir.path)/unpacked"
-            rm -rf "$UNPACK"
-            /usr/bin/ditto -x -k "\(zipPath.path)" "$UNPACK"
-            APP_SRC="$UNPACK/OpenClashWidget.app"
-            if [[ ! -d "$APP_SRC" ]]; then exit 1; fi
-            /usr/bin/xattr -cr "$APP_SRC"
+            sleep 0.6
             /usr/bin/pkill -x OpenClashWidget 2>/dev/null || true
-            sleep 0.5
+            /usr/bin/pluginkit -r /Applications/OpenClashWidget.app/Contents/PlugIns/OpenClashWidgetExtension.appex 2>/dev/null || true
+            sleep 0.4
             rm -rf /Applications/OpenClashWidget.app
-            cp -R "$APP_SRC" /Applications/OpenClashWidget.app
+            cp -R \(qAppSrc) /Applications/OpenClashWidget.app
             /usr/bin/xattr -cr /Applications/OpenClashWidget.app
             /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f /Applications/OpenClashWidget.app || true
             /usr/bin/pluginkit -a /Applications/OpenClashWidget.app/Contents/PlugIns/OpenClashWidgetExtension.appex || true
             /usr/bin/pluginkit -e use -i io.github.openclashwidget.widget || true
             /usr/bin/open -n /Applications/OpenClashWidget.app
-            rm -rf "\(workDir.path)"
+            rm -rf \(qWorkDir)
             """
             try script.write(to: scriptPath, atomically: true, encoding: .utf8)
-            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptPath.path)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptPath.path)
 
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: "/bin/bash")
@@ -238,17 +351,5 @@ final class UpdateManager: ObservableObject {
             statusMessage = "升级失败：\(error.localizedDescription)"
             presentInfoAlert(title: "升级失败", message: error.localizedDescription)
         }
-    }
-
-    static func isVersion(_ a: String, newerThan b: String) -> Bool {
-        let pa = a.split(separator: ".").compactMap { Int($0) }
-        let pb = b.split(separator: ".").compactMap { Int($0) }
-        let count = max(pa.count, pb.count)
-        for i in 0..<count {
-            let va = i < pa.count ? pa[i] : 0
-            let vb = i < pb.count ? pb[i] : 0
-            if va != vb { return va > vb }
-        }
-        return false
     }
 }

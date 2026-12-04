@@ -1,58 +1,65 @@
 import Foundation
+import Network
+import OSLog
 import SharedKit
 
-final class IPPurityChecker {
+actor IPPurityChecker {
+    private let logger = Logger(subsystem: "io.github.openclashwidget", category: "IPPurity")
     private let session: URLSession
+    private var ipCache: [String: IPPurityInfo] = [:]
+    private var providerCooldownUntil: [String: Date] = [:]
+    private let ipCacheTTL: TimeInterval = 1800
+    private let providerCooldownSeconds: TimeInterval = 300
 
     init() {
         let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 8.0
-        config.timeoutIntervalForResource = 12.0
+        config.timeoutIntervalForRequest = 6.0
+        config.timeoutIntervalForResource = 10.0
         config.waitsForConnectivity = false
         // 必须走系统/软路由代理，才能测出经过 OpenClash 分流后的真实落地出口 IP
         self.session = URLSession(configuration: config)
     }
 
-    /// 探测当前默认出口（命中默认海外代理规则；若某探测源意外走 CN 直连则自动跳过，防止错挂到海外节点）
-    func probeDefault() async -> IPPurityInfo? {
-        if let primary = await queryIPAPI(ip: nil), primary.countryCode.uppercased() != "CN" {
-            return await enrichWithIPAPIIs(base: primary)
-        }
-        if let fallback = await probeIPWhoIs(ip: nil), fallback.countryCode.uppercased() != "CN" {
-            return await enrichWithIPAPIIs(base: fallback)
-        }
-        // 第三/四兜底：使用必然命中海外代理规则的 Cloudflare 域名（不用 1.1.1.1，避免走 DIRECT 直连）
+    /// 探测当前默认出口（全链路 HTTPS；自动过滤 CN 直连回包，防止错挂到海外节点）
+    func probeDefault(forceRefreshCache: Bool = false) async -> IPPurityInfo? {
         for traceURL in ["https://www.cloudflare.com/cdn-cgi/trace", "https://dash.cloudflare.com/cdn-cgi/trace"] {
-            if let exitIP = await fetchTraceIP(urlString: traceURL) {
-                if let info = await queryIPAPI(ip: exitIP), info.countryCode.uppercased() != "CN" {
-                    return await enrichWithIPAPIIs(base: info)
+            if let trace = await fetchTrace(urlString: traceURL) {
+                if trace.loc.uppercased() == "CN" {
+                    logger.notice("probeDefault skipped CN trace from \(traceURL, privacy: .public)")
+                    continue
                 }
-                if let info = await probeIPWhoIs(ip: exitIP), info.countryCode.uppercased() != "CN" {
-                    return await enrichWithIPAPIIs(base: info)
+                if let info = await lookupIP(trace.ip, fallbackCountry: trace.loc, forceRefreshCache: forceRefreshCache) {
+                    return info
                 }
             }
         }
+        // 兜底：若 Cloudflare trace 不可达，直接请求 HTTPS 元数据源
+        if let directWho = await queryIPWhoIs(ip: nil), directWho.countryCode.uppercased() != "CN" {
+            return await enrichWithIPAPIIs(base: directWho)
+        }
+        if let directInfo = await queryIPInfo(ip: nil), directInfo.countryCode.uppercased() != "CN" {
+            return await enrichWithIPAPIIs(base: directInfo)
+        }
+        logger.warning("probeDefault returned nil across all HTTPS providers")
         return nil
     }
 
     /// 通过命中特定分流规则的 Cloudflare /cdn-cgi/trace 站点拿到该规则的真实出口 IP，再查该 IP 纯净度与风险标记
-    func probeForGroup(_ groupName: String) async -> IPPurityInfo? {
+    func probeForGroup(_ groupName: String, forceRefreshCache: Bool = false) async -> IPPurityInfo? {
         let urls = Self.traceURLs(for: groupName)
         guard !urls.isEmpty else { return nil }
         for urlStr in urls {
-            if let exitIP = await fetchTraceIP(urlString: urlStr) {
-                if let info = await queryIPAPI(ip: exitIP), info.countryCode.uppercased() != "CN" {
-                    return await enrichWithIPAPIIs(base: info)
-                }
-                if let fallback = await probeIPWhoIs(ip: exitIP), fallback.countryCode.uppercased() != "CN" {
-                    return await enrichWithIPAPIIs(base: fallback)
+            if let trace = await fetchTrace(urlString: urlStr) {
+                if trace.loc.uppercased() == "CN" { continue }
+                if let info = await lookupIP(trace.ip, fallbackCountry: trace.loc, forceRefreshCache: forceRefreshCache) {
+                    return info
                 }
             }
         }
         return nil
     }
 
-    static func traceURLs(for groupName: String) -> [String] {
+    nonisolated static func traceURLs(for groupName: String) -> [String] {
         let lower = groupName.lowercased()
         if lower.contains("ai") || lower.contains("openai") || lower.contains("claude") || lower.contains("chatgpt") || lower.contains("gpt") || lower.contains("gemini") {
             return [
@@ -69,7 +76,7 @@ final class IPPurityChecker {
         return []
     }
 
-    static func isDefaultLikeGroup(_ groupName: String) -> Bool {
+    nonisolated static func isDefaultLikeGroup(_ groupName: String) -> Bool {
         let upper = groupName.uppercased()
         return groupName.contains("默认")
             || groupName.contains("节点选择")
@@ -80,65 +87,135 @@ final class IPPurityChecker {
             || upper == "FINAL"
     }
 
-    private func fetchTraceIP(urlString: String) async -> String? {
+    nonisolated static func isValidIPLiteral(_ ip: String) -> Bool {
+        let trimmed = ip.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        return IPv4Address(trimmed) != nil || IPv6Address(trimmed) != nil
+    }
+
+    // MARK: - IP Cache & Provider Cooldown
+
+    private func isInCooldown(_ provider: String) -> Bool {
+        guard let until = providerCooldownUntil[provider] else { return false }
+        return Date() < until
+    }
+
+    private func markCooldown(_ provider: String) {
+        providerCooldownUntil[provider] = Date().addingTimeInterval(providerCooldownSeconds)
+    }
+
+    private func lookupIP(_ ip: String, fallbackCountry: String, forceRefreshCache: Bool) async -> IPPurityInfo? {
+        guard Self.isValidIPLiteral(ip) else { return nil }
+        if !forceRefreshCache,
+           let cached = ipCache[ip],
+           Date().timeIntervalSince(cached.checkedAt) < ipCacheTTL {
+            return IPPurityInfo(
+                ip: cached.ip,
+                countryCode: cached.countryCode,
+                city: cached.city,
+                isp: cached.isp,
+                asn: cached.asn,
+                ispType: cached.ispType,
+                riskFlags: cached.riskFlags,
+                levelRaw: cached.levelRaw,
+                checkedAt: Date()
+            )
+        }
+
+        var base: IPPurityInfo? = nil
+        if let who = await queryIPWhoIs(ip: ip), who.countryCode.uppercased() != "CN" {
+            base = who
+        } else if let info = await queryIPInfo(ip: ip), info.countryCode.uppercased() != "CN" {
+            base = info
+        }
+        guard let resolved = base else { return nil }
+        let enriched = await enrichWithIPAPIIs(base: resolved)
+        if ipCache.count >= 64 {
+            ipCache.removeAll(keepingCapacity: true)
+        }
+        ipCache[ip] = enriched
+        return enriched
+    }
+
+    private func fetchTrace(urlString: String) async -> (ip: String, loc: String)? {
         guard let url = URL(string: urlString) else { return nil }
-        var req = URLRequest(url: url, timeoutInterval: 8.0)
+        var req = URLRequest(url: url, timeoutInterval: 6.0)
         req.setValue("curl/8.0", forHTTPHeaderField: "User-Agent")
         do {
             let (data, resp) = try await session.data(for: req)
             guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
                   let text = String(data: data, encoding: .utf8) else {
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
+                logger.warning("fetchTrace non-2xx (\(code)) for \(urlString, privacy: .public)")
                 return nil
             }
+            var foundIP = ""
+            var foundLoc = ""
             for line in text.components(separatedBy: .newlines) {
                 if line.hasPrefix("ip=") {
-                    let ip = String(line.dropFirst(3)).trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !ip.isEmpty { return ip }
+                    foundIP = String(line.dropFirst(3)).trimmingCharacters(in: .whitespacesAndNewlines)
+                } else if line.hasPrefix("loc=") {
+                    foundLoc = String(line.dropFirst(4)).trimmingCharacters(in: .whitespacesAndNewlines)
                 }
             }
-            return nil
+            guard Self.isValidIPLiteral(foundIP) else {
+                logger.warning("fetchTrace invalid IP literal from \(urlString, privacy: .public)")
+                return nil
+            }
+            return (foundIP, foundLoc)
         } catch {
+            logger.warning("fetchTrace error for \(urlString, privacy: .public): \(error.localizedDescription, privacy: .public)")
             return nil
         }
     }
 
-    // MARK: - 主源：ip-api.com（含 ASN、ISP、Mobile、Proxy、Hosting）
+    // MARK: - 主源（HTTPS）：ipwho.is
 
-    private func queryIPAPI(ip: String?) async -> IPPurityInfo? {
-        let pathPart = (ip != nil && !ip!.isEmpty) ? "/\(ip!)" : ""
-        guard let url = URL(string: "http://ip-api.com/json\(pathPart)?fields=status,countryCode,city,isp,org,as,asname,mobile,proxy,hosting,query") else {
-            return nil
+    private func queryIPWhoIs(ip: String?) async -> IPPurityInfo? {
+        guard !isInCooldown("ipwho.is") else { return nil }
+        var comps = URLComponents()
+        comps.scheme = "https"
+        comps.host = "ipwho.is"
+        if let ip, Self.isValidIPLiteral(ip) {
+            comps.path = "/\(ip)"
+        } else {
+            comps.path = "/"
         }
+        guard let url = comps.url else { return nil }
         do {
             let (data, resp) = try await session.data(from: url)
-            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  (json["status"] as? String) == "success" else {
+            guard let http = resp as? HTTPURLResponse else { return nil }
+            if http.statusCode == 429 || http.statusCode >= 500 {
+                markCooldown("ipwho.is")
                 return nil
             }
-            let resolvedIP = (json["query"] as? String) ?? ip ?? ""
-            let country = (json["countryCode"] as? String) ?? ""
+            guard (200...299).contains(http.statusCode),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  (json["success"] as? Bool) == true else {
+                return nil
+            }
+            let resolvedIP = (json["ip"] as? String) ?? ip ?? ""
+            let country = (json["country_code"] as? String) ?? ""
             let city = (json["city"] as? String) ?? ""
-            let isp = (json["isp"] as? String) ?? (json["org"] as? String) ?? ""
-            let org = (json["org"] as? String) ?? ""
-            let asField = (json["as"] as? String) ?? ""
-            let isMobile = (json["mobile"] as? Bool) ?? false
-            let isProxy = (json["proxy"] as? Bool) ?? false
-            let isHostingAPI = (json["hosting"] as? Bool) ?? false
+            let conn = json["connection"] as? [String: Any]
+            let isp = (conn?["isp"] as? String) ?? (conn?["org"] as? String) ?? ""
+            let org = (conn?["org"] as? String) ?? ""
+            let asnNum = conn?["asn"]
+            let asnStr = (asnNum != nil) ? "AS\(asnNum!) \(isp)" : isp
 
-            return Self.buildPurityInfo(
+            return PurityClassifier.buildPurityInfo(
                 ip: resolvedIP,
                 countryCode: country,
                 city: city,
                 isp: isp,
                 org: org,
-                asn: asField,
-                isMobile: isMobile,
-                isProxy: isProxy,
+                asn: asnStr,
+                isMobile: false,
+                isProxy: false,
                 isVPN: false,
                 isTor: false,
                 isAbuser: false,
-                isHosting: isHostingAPI,
+                isHosting: false,
                 explicitASNType: nil
             )
         } catch {
@@ -146,18 +223,83 @@ final class IPPurityChecker {
         }
     }
 
-    // MARK: - 增强源：api.ipapi.is/?q=<ip>（补充 asn.type / is_abuser / is_vpn / is_tor，429 时无感跳过）
+    // MARK: - 备源（HTTPS）：ipinfo.io
+
+    private func queryIPInfo(ip: String?) async -> IPPurityInfo? {
+        guard !isInCooldown("ipinfo.io") else { return nil }
+        var comps = URLComponents()
+        comps.scheme = "https"
+        comps.host = "ipinfo.io"
+        if let ip, Self.isValidIPLiteral(ip) {
+            comps.path = "/\(ip)/json"
+        } else {
+            comps.path = "/json"
+        }
+        guard let url = comps.url else { return nil }
+        do {
+            let (data, resp) = try await session.data(from: url)
+            guard let http = resp as? HTTPURLResponse else { return nil }
+            if http.statusCode == 429 || http.statusCode >= 500 {
+                markCooldown("ipinfo.io")
+                return nil
+            }
+            guard (200...299).contains(http.statusCode),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                return nil
+            }
+            let resolvedIP = (json["ip"] as? String) ?? ip ?? ""
+            let country = (json["country"] as? String) ?? ""
+            let city = (json["city"] as? String) ?? ""
+            let orgRaw = (json["org"] as? String) ?? ""
+            var asnStr = ""
+            var ispStr = orgRaw
+            if orgRaw.hasPrefix("AS"), let spaceIdx = orgRaw.firstIndex(of: " ") {
+                asnStr = orgRaw
+                ispStr = String(orgRaw[orgRaw.index(after: spaceIdx)...]).trimmingCharacters(in: .whitespaces)
+            }
+            return PurityClassifier.buildPurityInfo(
+                ip: resolvedIP,
+                countryCode: country,
+                city: city,
+                isp: ispStr,
+                org: orgRaw,
+                asn: asnStr,
+                isMobile: false,
+                isProxy: false,
+                isVPN: false,
+                isTor: false,
+                isAbuser: false,
+                isHosting: false,
+                explicitASNType: nil
+            )
+        } catch {
+            return nil
+        }
+    }
+
+    // MARK: - 增强源（HTTPS）：api.ipapi.is（429/5xx 自动 5 分钟熔断冷却）
 
     private func enrichWithIPAPIIs(base: IPPurityInfo) async -> IPPurityInfo {
-        guard !base.ip.isEmpty,
-              let url = URL(string: "https://api.ipapi.is/?q=\(base.ip)") else {
+        guard !isInCooldown("api.ipapi.is"), Self.isValidIPLiteral(base.ip) else {
             return base
         }
-        var req = URLRequest(url: url, timeoutInterval: 4.5)
+        var comps = URLComponents()
+        comps.scheme = "https"
+        comps.host = "api.ipapi.is"
+        comps.path = "/"
+        comps.queryItems = [URLQueryItem(name: "q", value: base.ip)]
+        guard let url = comps.url else { return base }
+
+        var req = URLRequest(url: url, timeoutInterval: 3.5)
         req.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
         do {
             let (data, resp) = try await session.data(for: req)
-            guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
+            guard let http = resp as? HTTPURLResponse else { return base }
+            if http.statusCode == 429 || http.statusCode >= 500 {
+                markCooldown("api.ipapi.is")
+                return base
+            }
+            guard http.statusCode == 200,
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                 return base
             }
@@ -184,7 +326,7 @@ final class IPPurityChecker {
             let baseHadProxy = base.riskFlags.contains("代理/VPN")
             let baseHadHosting = base.riskFlags.contains("机房托管")
 
-            return Self.buildPurityInfo(
+            return PurityClassifier.buildPurityInfo(
                 ip: base.ip,
                 countryCode: base.countryCode,
                 city: base.city,
@@ -202,121 +344,5 @@ final class IPPurityChecker {
         } catch {
             return base
         }
-    }
-
-    // MARK: - 兜底源：ipwho.is
-
-    private func probeIPWhoIs(ip: String?) async -> IPPurityInfo? {
-        let suffix = (ip != nil && !ip!.isEmpty) ? ip! : ""
-        guard let url = URL(string: "https://ipwho.is/\(suffix)") else { return nil }
-        do {
-            let (data, resp) = try await session.data(from: url)
-            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  (json["success"] as? Bool) == true else {
-                return nil
-            }
-            let resolvedIP = (json["ip"] as? String) ?? ip ?? ""
-            let country = (json["country_code"] as? String) ?? ""
-            let city = (json["city"] as? String) ?? ""
-            let conn = json["connection"] as? [String: Any]
-            let isp = (conn?["isp"] as? String) ?? (conn?["org"] as? String) ?? ""
-            let org = (conn?["org"] as? String) ?? ""
-            let asnNum = conn?["asn"]
-            let asnStr = (asnNum != nil) ? "AS\(asnNum!) \(isp)" : isp
-
-            return Self.buildPurityInfo(
-                ip: resolvedIP,
-                countryCode: country,
-                city: city,
-                isp: isp,
-                org: org,
-                asn: asnStr,
-                isMobile: false,
-                isProxy: false,
-                isVPN: false,
-                isTor: false,
-                isAbuser: false,
-                isHosting: false,
-                explicitASNType: nil
-            )
-        } catch {
-            return nil
-        }
-    }
-
-    // MARK: - ASN/ISP 性质与风险标记综合判定
-
-    static func buildPurityInfo(
-        ip: String,
-        countryCode: String,
-        city: String,
-        isp: String,
-        org: String,
-        asn: String,
-        isMobile: Bool,
-        isProxy: Bool,
-        isVPN: Bool,
-        isTor: Bool,
-        isAbuser: Bool,
-        isHosting: Bool,
-        explicitASNType: String?
-    ) -> IPPurityInfo {
-        let combined = "\(isp) \(org) \(asn)".lowercased()
-
-        // 常见云厂商 / VPS / 机房中转商关键词（弥补免费库对小众机房的漏标）
-        let hostingKeywords = [
-            "cloud", "hosting", "datacenter", "data center", "server", "vps",
-            "digitalocean", "amazon", "aws", "google", "microsoft", "azure",
-            "linode", "akamai connected", "vultr", "choopa", "hetzner", "ovh",
-            "oracle", "alibaba", "aliyun", "tencent", "ucloud", "huawei",
-            "akari", "sakura", "zenlayer", "dmit", "racknerd", "colocrossing",
-            "leaseweb", "cogent", "quadranet", "psychz", "bandwagon", "it7",
-            "misaka", "x Tom", "xtom", "hytron", "bwh", "cdn77", "m247", "datapacket"
-        ]
-        let heuristicHosting = hostingKeywords.contains { combined.contains($0.lowercased()) }
-
-        let normalizedType = explicitASNType?.lowercased() ?? ""
-        let isHostingFinal = isHosting || normalizedType == "hosting" || heuristicHosting
-
-        let ispType: String
-        if isHostingFinal {
-            ispType = "机房托管 (Hosting)"
-        } else if isMobile {
-            ispType = "移动网络 (Mobile)"
-        } else if normalizedType == "business" {
-            ispType = "商业网络 (Business)"
-        } else if normalizedType == "education" {
-            ispType = "教育网 (Education)"
-        } else {
-            ispType = "住宅宽带 (ISP)"
-        }
-
-        var flags: [String] = []
-        if isAbuser { flags.append("高滥用风险") }
-        if isTor { flags.append("Tor出口") }
-        if isProxy || isVPN { flags.append("代理/VPN") }
-        if isHostingFinal { flags.append("机房托管") }
-
-        let level: String
-        if isAbuser || isTor || isProxy || isVPN {
-            level = "risk"
-        } else if isHostingFinal {
-            level = "hosting"
-        } else {
-            level = "clean"
-        }
-
-        return IPPurityInfo(
-            ip: ip,
-            countryCode: countryCode,
-            city: city,
-            isp: isp,
-            asn: asn,
-            ispType: ispType,
-            riskFlags: flags,
-            levelRaw: level,
-            checkedAt: Date()
-        )
     }
 }

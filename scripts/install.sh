@@ -13,10 +13,21 @@ INSTALL_DEST="/Applications/$APP_NAME.app"
 
 if [[ "${1:-}" != "" && -d "${1}" ]]; then
     SRC_APP="$1"
+    SRC_REAL="$(cd "$SRC_APP" && pwd -P)"
+    DEST_REAL="$INSTALL_DEST"
+    if [[ -d "$INSTALL_DEST" ]]; then
+        DEST_REAL="$(cd "$INSTALL_DEST" && pwd -P)"
+    fi
+
     echo "==> Installing prebuilt app from $SRC_APP..."
     pkill -x "$APP_NAME" 2>/dev/null || true
-    rm -rf "$INSTALL_DEST"
-    cp -R "$SRC_APP" "$INSTALL_DEST"
+    pluginkit -r "$INSTALL_DEST/Contents/PlugIns/$EXT_NAME.appex" 2>/dev/null || true
+    if [[ "$SRC_REAL" != "$DEST_REAL" ]]; then
+        rm -rf "$INSTALL_DEST"
+        cp -R "$SRC_APP" "$INSTALL_DEST"
+    else
+        echo "==> Source app is already in $INSTALL_DEST, skipping copy."
+    fi
     xattr -cr "$INSTALL_DEST"
     /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$INSTALL_DEST" || true
     pluginkit -a "$INSTALL_DEST/Contents/PlugIns/$EXT_NAME.appex" || true

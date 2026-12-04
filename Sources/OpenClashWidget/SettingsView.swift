@@ -1,3 +1,4 @@
+import SharedKit
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -77,11 +78,7 @@ struct SettingsView: View {
     }
 
     private var allLocations: [String] {
-        var set = Set(appState.diagnostics.allLocations)
-        for key in appState.config.profiles.keys {
-            set.insert(key)
-        }
-        return Array(set).sorted()
+        appState.availableLocationNames
     }
 
     private var effectiveTestBaseURL: String {
@@ -319,31 +316,13 @@ struct SettingsView: View {
                                 .foregroundStyle(.secondary)
                                 .padding(.vertical, 4)
                         } else {
-                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 130), spacing: 6)], alignment: .leading, spacing: 6) {
-                                ForEach(candidatePool, id: \.self) { group in
-                                    let isPinned = pinnedGroups.contains(group)
-                                    Button {
-                                        if isPinned {
-                                            pinnedGroups.removeAll { $0 == group }
-                                        } else {
-                                            pinnedGroups.append(group)
-                                        }
-                                    } label: {
-                                        HStack(spacing: 5) {
-                                            Image(systemName: isPinned ? "checkmark.square.fill" : "square")
-                                                .foregroundStyle(isPinned ? Color.accentColor : .secondary)
-                                            Text(group)
-                                                .font(.system(size: 11.5))
-                                                .lineLimit(1)
-                                            Spacer()
-                                        }
-                                        .padding(.horizontal, 7)
-                                        .padding(.vertical, 4)
-                                        .background(Color.primary.opacity(isPinned ? 0.1 : 0.04), in: RoundedRectangle(cornerRadius: 6))
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
+                            groupSelectionGrid(
+                                pool: candidatePool,
+                                selection: $pinnedGroups,
+                                selectedIcon: "checkmark.square.fill",
+                                unselectedIcon: "square",
+                                activeColor: .accentColor
+                            )
                         }
                     }
                     .padding(6)
@@ -370,31 +349,13 @@ struct SettingsView: View {
                                 .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
                         } else {
-                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 130), spacing: 6)], alignment: .leading, spacing: 6) {
-                                ForEach(candidatePool, id: \.self) { group in
-                                    let isSelected = statusBarGroups.contains(group)
-                                    Button {
-                                        if isSelected {
-                                            statusBarGroups.removeAll { $0 == group }
-                                        } else {
-                                            statusBarGroups.append(group)
-                                        }
-                                    } label: {
-                                        HStack(spacing: 5) {
-                                            Image(systemName: isSelected ? "circle.inset.filled" : "circle")
-                                                .foregroundStyle(isSelected ? HealthStatus.healthy.color : .secondary)
-                                            Text(group)
-                                                .font(.system(size: 11.5))
-                                                .lineLimit(1)
-                                            Spacer()
-                                        }
-                                        .padding(.horizontal, 7)
-                                        .padding(.vertical, 4)
-                                        .background(Color.primary.opacity(isSelected ? 0.1 : 0.04), in: RoundedRectangle(cornerRadius: 6))
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
+                            groupSelectionGrid(
+                                pool: candidatePool,
+                                selection: $statusBarGroups,
+                                selectedIcon: "circle.inset.filled",
+                                unselectedIcon: "circle",
+                                activeColor: HealthStatus.healthy.color
+                            )
                         }
                     }
                     .padding(6)
@@ -428,23 +389,12 @@ struct SettingsView: View {
                     if val {
                         Task { await appState.refreshIPPurity(force: true) }
                     } else {
-                        appState.publishWidgetSnapshot()
+                        appState.publishWidgetSnapshot(force: true)
                     }
                 }
             ))
             .toggleStyle(.checkbox)
-            .help("每 5 分钟自动探测当前默认出口 IP 纯净度（纯净/机房/代理标记）")
-
-            Toggle("额外悬浮窗", isOn: Binding(
-                get: { appState.config.showDesktopWidget },
-                set: { val in
-                    appState.config.showDesktopWidget = val
-                    appState.saveConfig()
-                    NotificationCenter.default.post(name: .widgetVisibilityChanged, object: nil)
-                }
-            ))
-            .toggleStyle(.checkbox)
-            .help("默认使用 macOS 原生桌面小组件（桌面右键「编辑小组件」添加）；如需旧款桌面悬浮窗可勾选此项")
+            .help("每 5 分钟通过 HTTPS 探测当前出口 IP 纯净度（住宅/机房/代理风险）")
 
             Picker("刷新", selection: Binding(
                 get: { appState.config.refreshIntervalSeconds },
@@ -472,7 +422,7 @@ struct SettingsView: View {
                 .disabled(updateManager.isInstalling)
             } else {
                 Button {
-                    Task { await updateManager.checkForUpdates(presentAlertIfManual: false) }
+                    Task { await updateManager.checkForUpdates(presentAlertIfManual: true) }
                 } label: {
                     if updateManager.isChecking {
                         ProgressView().controlSize(.mini)
@@ -483,6 +433,40 @@ struct SettingsView: View {
                 .controlSize(.small)
                 .disabled(updateManager.isChecking)
                 .help(updateManager.statusMessage ?? "仅手动点击时请求 GitHub Releases 检查更新")
+            }
+        }
+    }
+
+    private func groupSelectionGrid(
+        pool: [String],
+        selection: Binding<[String]>,
+        selectedIcon: String,
+        unselectedIcon: String,
+        activeColor: Color
+    ) -> some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 130), spacing: 6)], alignment: .leading, spacing: 6) {
+            ForEach(pool, id: \.self) { group in
+                let isSelected = selection.wrappedValue.contains(group)
+                Button {
+                    if isSelected {
+                        selection.wrappedValue.removeAll { $0 == group }
+                    } else {
+                        selection.wrappedValue.append(group)
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: isSelected ? selectedIcon : unselectedIcon)
+                            .foregroundStyle(isSelected ? activeColor : .secondary)
+                        Text(group)
+                            .font(.system(size: 11.5))
+                            .lineLimit(1)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 4)
+                    .background(Color.primary.opacity(isSelected ? 0.1 : 0.04), in: RoundedRectangle(cornerRadius: 6))
+                }
+                .buttonStyle(.plain)
             }
         }
     }
@@ -518,7 +502,7 @@ struct SettingsView: View {
         statusBarGroups = p.statusBarGroups
         priorityKeywordsText = appState.config.priorityKeywords.joined(separator: ", ")
         regionOrder = appState.config.regionOrder.isEmpty ? ["SG", "HK", "US", "JP", "TW"] : appState.config.regionOrder
-        secret = KeychainStore.loadSecret(for: location)
+        secret = SecretStore.loadSecret(for: location)
         fetchedGroups = (location == appState.activeLocationName) ? appState.orderedGroups : []
         testResultMessage = nil
     }

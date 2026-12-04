@@ -1,36 +1,6 @@
 import Foundation
+import SharedKit
 import SwiftUI
-
-enum HealthStatus: String, Codable {
-    case healthy    // < 300ms
-    case slow       // 300 - 800ms
-    case error      // timeout / unreachable / > 2000ms
-    case standby    // 未配置 / 待机
-    case offline    // 离开局域网 / 无法连接
-    case direct     // DIRECT / REJECT
-
-    var color: Color {
-        switch self {
-        case .healthy: return Color(red: 0.19, green: 0.82, blue: 0.35)
-        case .slow: return Color(red: 1.0, green: 0.72, blue: 0.16)
-        case .error: return Color(red: 1.0, green: 0.27, blue: 0.23)
-        case .standby: return Color.secondary.opacity(0.65)
-        case .offline: return Color.secondary
-        case .direct: return Color(red: 0.25, green: 0.62, blue: 1.0)
-        }
-    }
-
-    var label: String {
-        switch self {
-        case .healthy: return "健康"
-        case .slow: return "偏慢"
-        case .error: return "异常"
-        case .standby: return "待机"
-        case .offline: return "离线"
-        case .direct: return "直连"
-        }
-    }
-}
 
 struct LocationProfile: Codable, Identifiable, Equatable {
     var id: String { locationName }
@@ -47,7 +17,7 @@ struct LocationProfile: Codable, Identifiable, Equatable {
 
     init(
         locationName: String,
-        enabled: Bool,
+        enabled: Bool = true,
         autoDiscoverAPI: Bool = true,
         apiPort: Int = 9090,
         apiBaseURL: String = "",
@@ -82,26 +52,6 @@ struct LocationProfile: Codable, Identifiable, Equatable {
         dashboardPath = try c.decodeIfPresent(String.self, forKey: .dashboardPath) ?? "/cgi-bin/luci/admin/services/openclash"
         testURL = try c.decodeIfPresent(String.self, forKey: .testURL) ?? "http://www.gstatic.com/generate_204"
     }
-
-    static func defaultProfile(for locationName: String) -> LocationProfile {
-        return LocationProfile(
-            locationName: locationName,
-            enabled: true,
-            autoDiscoverAPI: true,
-            apiPort: 9090,
-            apiBaseURL: "",
-            pinnedGroups: [],
-            statusBarGroups: [],
-            testURL: "http://www.gstatic.com/generate_204"
-        )
-    }
-}
-
-struct WindowFrameConfig: Codable, Equatable {
-    var x: Double
-    var y: Double
-    var width: Double
-    var height: Double
 }
 
 struct AppConfig: Codable, Equatable {
@@ -112,9 +62,6 @@ struct AppConfig: Codable, Equatable {
     var regionOrder: [String] = ["SG", "HK", "US", "JP", "TW"]
     var refreshIntervalSeconds: Int = 10
     var enableIPPurityCheck: Bool = true
-    var lockWidgetPosition: Bool = false
-    var widgetFrame: WindowFrameConfig? = nil
-    var showDesktopWidget: Bool = false
 
     init() {}
 
@@ -127,28 +74,6 @@ struct AppConfig: Codable, Equatable {
         regionOrder = try c.decodeIfPresent([String].self, forKey: .regionOrder) ?? ["SG", "HK", "US", "JP", "TW"]
         refreshIntervalSeconds = try c.decodeIfPresent(Int.self, forKey: .refreshIntervalSeconds) ?? 10
         enableIPPurityCheck = try c.decodeIfPresent(Bool.self, forKey: .enableIPPurityCheck) ?? true
-        lockWidgetPosition = try c.decodeIfPresent(Bool.self, forKey: .lockWidgetPosition) ?? false
-        widgetFrame = try c.decodeIfPresent(WindowFrameConfig.self, forKey: .widgetFrame)
-        showDesktopWidget = try c.decodeIfPresent(Bool.self, forKey: .showDesktopWidget) ?? false
-    }
-}
-
-struct ProxyNodeInfo: Identifiable, Equatable {
-    var id: String { name }
-    let name: String
-    let type: String
-    let now: String?
-    let all: [String]
-    let lastDelay: Int?
-
-    var isGroup: Bool { !all.isEmpty }
-    var isAutoTestGroup: Bool {
-        let lower = type.lowercased()
-        return lower == "urltest" || lower == "smart" || lower == "fallback" || lower == "loadbalance"
-    }
-    var isSelectableGroup: Bool {
-        let lower = type.lowercased()
-        return lower == "selector" || lower == "fallback" || lower == "urltest" || lower == "loadbalance" || lower == "smart"
     }
 }
 
@@ -158,9 +83,9 @@ struct RuleGroupDisplay: Identifiable, Equatable {
     let selectedChild: String
     let resolvedLeaf: String
     let isNested: Bool
-    let delayMs: Int?
-    let status: HealthStatus
-    let candidates: [String]
+    var delayMs: Int?
+    var status: HealthStatus
+    var candidates: [String]
     let groupType: String
 
     var displaySubtitle: String {
@@ -171,25 +96,18 @@ struct RuleGroupDisplay: Identifiable, Equatable {
     }
 
     var delayText: String {
-        let upper = resolvedLeaf.uppercased()
-        if upper == "DIRECT" { return "直连" }
-        if upper == "REJECT" || upper == "REJECT-DROP" { return "拦截" }
-        if let ms = delayMs, ms > 0 {
-            return "\(ms) ms"
-        }
-        switch status {
-        case .error: return "超时"
-        case .offline: return "离线"
-        case .standby: return "--"
-        default: return "测速中"
-        }
+        ProxyLogic.delayBadgeText(
+            leafName: resolvedLeaf,
+            delayMs: delayMs,
+            status: status,
+            untestedPlaceholder: "测速中"
+        )
     }
 }
 
 enum InterfaceKind: String {
     case wifi = "Wi-Fi"
     case wired = "有线"
-    case other = "其他"
 }
 
 struct NetworkInterfaceDiag: Identifiable, Equatable {
@@ -212,12 +130,6 @@ struct NetworkInterfaceDiag: Identifiable, Equatable {
     var routerMissing: Bool {
         isActive && (router == nil || router?.isEmpty == true)
     }
-}
-
-enum NetworkDiagSeverity: Equatable {
-    case ok
-    case warning
-    case critical
 }
 
 struct NetworkDiagnostics: Equatable {

@@ -8,7 +8,8 @@ let package = Package(
     ],
     products: [
         .executable(name: "OpenClashWidget", targets: ["OpenClashWidget"]),
-        .executable(name: "OpenClashWidgetExtension", targets: ["OpenClashWidgetExtension"])
+        .executable(name: "OpenClashWidgetExtension", targets: ["OpenClashWidgetExtension"]),
+        .executable(name: "OpenClashWidgetTests", targets: ["OpenClashWidgetTests"])
     ],
     targets: [
         .target(
@@ -22,7 +23,6 @@ let package = Package(
             linkerSettings: [
                 .linkedFramework("AppKit"),
                 .linkedFramework("SwiftUI"),
-                .linkedFramework("Security"),
                 .linkedFramework("Network"),
                 .linkedFramework("UserNotifications"),
                 .linkedFramework("WidgetKit")
@@ -38,6 +38,11 @@ let package = Package(
                 .linkedFramework("AppKit"),
                 .unsafeFlags(["-Xlinker", "-e", "-Xlinker", "_NSExtensionMain"])
             ]
+        ),
+        .executableTarget(
+            name: "OpenClashWidgetTests",
+            dependencies: ["SharedKit"],
+            path: "Tests/OpenClashWidgetTests"
         )
     ]
 )

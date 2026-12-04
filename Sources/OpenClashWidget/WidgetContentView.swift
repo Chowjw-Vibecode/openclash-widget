@@ -27,7 +27,6 @@ struct CandidateDropDelegate: DropDelegate {
 
 struct WidgetContentView: View {
     @ObservedObject var appState: AppState
-    let isPopover: Bool
     let openSettings: () -> Void
     var onPopoverHeightChange: ((CGFloat) -> Void)? = nil
 
@@ -36,7 +35,11 @@ struct WidgetContentView: View {
     @State private var candidateSearchText: String = ""
     @State private var expandedPurityGroup: String? = nil
 
-    private var desiredPopoverHeight: CGFloat {
+    static func estimatedPopoverHeight(
+        appState: AppState,
+        showNetworkDetails: Bool,
+        expandedPurityGroup: String?
+    ) -> CGFloat {
         // 精准估算内容高度并限制在 [250, 620]，避免 NSPopover 布局抖动或越界
         var h: CGFloat = 28 // 上下 padding
         h += 42             // headerBar
@@ -71,6 +74,14 @@ struct WidgetContentView: View {
         return min(620, max(250, h))
     }
 
+    private var desiredPopoverHeight: CGFloat {
+        Self.estimatedPopoverHeight(
+            appState: appState,
+            showNetworkDetails: showNetworkDetails,
+            expandedPurityGroup: expandedPurityGroup
+        )
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             headerBar
@@ -99,17 +110,13 @@ struct WidgetContentView: View {
             footerBar
         }
         .padding(14)
-        .frame(width: isPopover ? 376 : nil, alignment: .topLeading)
-        .frame(maxWidth: isPopover ? 376 : .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .frame(width: 376, alignment: .topLeading)
+        .frame(maxWidth: 376, maxHeight: .infinity, alignment: .topLeading)
         .onAppear {
-            if isPopover {
-                onPopoverHeightChange?(desiredPopoverHeight)
-            }
+            onPopoverHeightChange?(desiredPopoverHeight)
         }
         .onChange(of: desiredPopoverHeight) { _, newHeight in
-            if isPopover {
-                onPopoverHeightChange?(newHeight)
-            }
+            onPopoverHeightChange?(newHeight)
         }
     }
 
@@ -245,11 +252,7 @@ struct WidgetContentView: View {
     }
 
     private var availableLocationNames: [String] {
-        var set = Set(appState.diagnostics.allLocations)
-        for key in appState.config.profiles.keys {
-            set.insert(key)
-        }
-        return Array(set).sorted()
+        appState.availableLocationNames
     }
 
     // MARK: - DNS & Route Diagnostics
@@ -313,19 +316,11 @@ struct WidgetContentView: View {
     }
 
     private var diagIcon: String {
-        switch appState.diagnostics.severity {
-        case .ok: return "checkmark.shield.fill"
-        case .warning: return "exclamationmark.triangle.fill"
-        case .critical: return "xmark.octagon.fill"
-        }
+        appState.diagnostics.severity.iconName
     }
 
     private var diagTint: Color {
-        switch appState.diagnostics.severity {
-        case .ok: return HealthStatus.healthy.color
-        case .warning: return HealthStatus.slow.color
-        case .critical: return HealthStatus.error.color
-        }
+        appState.diagnostics.severity.color
     }
 
     private var diagBackground: Color {
@@ -632,7 +627,7 @@ struct WidgetContentView: View {
                             Image(systemName: "bolt.horizontal.fill")
                                 .font(.system(size: 9))
                         }
-                        Text("测速")
+                        Text(group.candidates.count > 24 ? "测速(前24)" : "测速")
                             .font(.system(size: 10, weight: .medium))
                     }
                     .foregroundStyle(.secondary)
@@ -739,8 +734,12 @@ struct WidgetContentView: View {
             Text("拦截")
                 .font(.system(size: 11, design: .monospaced))
                 .foregroundStyle(.secondary)
+        } else if upper == "PASS" {
+            Text("放行")
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(HealthStatus.direct.color)
         } else if let ms = delay, ms > 0 {
-            let color = OpenClashClient.evaluateHealth(for: candidate, delayMs: ms).color
+            let color = ProxyLogic.evaluateHealth(for: candidate, delayMs: ms).color
             Text("\(ms) ms")
                 .font(.system(size: 11, design: .monospaced))
                 .foregroundStyle(color)
@@ -780,7 +779,7 @@ struct WidgetContentView: View {
                 Button("复制IP") {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(purity.ip, forType: .string)
-                    appState.statusBanner = "已复制出口 IP：\(purity.ip)"
+                    appState.showBanner("已复制出口 IP：\(purity.ip)")
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.mini)
@@ -797,12 +796,7 @@ struct WidgetContentView: View {
     }
 
     private func purityColor(_ levelRaw: String) -> Color {
-        switch levelRaw {
-        case "clean": return HealthStatus.healthy.color
-        case "hosting": return HealthStatus.slow.color
-        case "risk", "proxy": return HealthStatus.error.color
-        default: return .secondary
-        }
+        PurityClassifier.color(for: levelRaw)
     }
 
     private func emptyStateView(icon: String, title: String, message: String) -> some View {
@@ -834,7 +828,7 @@ struct WidgetContentView: View {
     private var footerBar: some View {
         HStack(spacing: 6) {
             if let ts = appState.lastUpdated {
-                Text("更新于 \(Self.timeFormatter.string(from: ts))")
+                Text("更新于 \(SharedFormatters.hmsString(from: ts))")
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundStyle(.secondary)
             } else {
@@ -860,32 +854,7 @@ struct WidgetContentView: View {
                 .buttonStyle(.plain)
                 .help("在浏览器中打开 OpenClash Web 后台")
             }
-
-            if !isPopover {
-                Button {
-                    appState.setLockWidgetPosition(!appState.config.lockWidgetPosition)
-                    NotificationCenter.default.post(name: .widgetLockChanged, object: nil)
-                } label: {
-                    Image(systemName: appState.config.lockWidgetPosition ? "lock.fill" : "lock.open")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-                .help(appState.config.lockWidgetPosition ? "已锁定桌面位置（点击解锁拖动）" : "可拖动位置（点击锁定防误触）")
-            }
         }
         .padding(.top, 2)
     }
-
-    private static let timeFormatter: DateFormatter = {
-        let df = DateFormatter()
-        df.dateFormat = "HH:mm:ss"
-        return df
-    }()
-}
-
-extension Notification.Name {
-    static let widgetLockChanged = Notification.Name("io.github.openclashwidget.lockChanged")
-    static let widgetVisibilityChanged = Notification.Name("io.github.openclashwidget.visibilityChanged")
-    static let widgetResetPosition = Notification.Name("io.github.openclashwidget.resetPosition")
 }

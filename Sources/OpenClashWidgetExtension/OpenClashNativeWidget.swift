@@ -6,28 +6,31 @@ struct OpenClashEntry: TimelineEntry {
     let date: Date
     let snapshot: WidgetSnapshot
     let isLoadedFromHost: Bool
+    let loadErrorMessage: String?
 }
 
 struct OpenClashProvider: TimelineProvider {
     func placeholder(in context: Context) -> OpenClashEntry {
-        OpenClashEntry(date: Date(), snapshot: .placeholder, isLoadedFromHost: false)
+        OpenClashEntry(date: Date(), snapshot: .placeholder, isLoadedFromHost: false, loadErrorMessage: nil)
     }
 
-    func getSnapshot(in context: Context, completion: @escaping (OpenClashEntry) -> Void) {
-        if let snap = SharedSnapshotStore.load() {
-            completion(OpenClashEntry(date: snap.updatedAt, snapshot: snap, isLoadedFromHost: true))
-        } else {
-            completion(OpenClashEntry(date: Date(), snapshot: .placeholder, isLoadedFromHost: false))
+    private func makeEntry() -> OpenClashEntry {
+        switch SharedSnapshotStore.loadResult() {
+        case .loaded(let snap):
+            return OpenClashEntry(date: snap.updatedAt, snapshot: snap, isLoadedFromHost: true, loadErrorMessage: nil)
+        case .missing:
+            return OpenClashEntry(date: Date(), snapshot: .placeholder, isLoadedFromHost: false, loadErrorMessage: nil)
+        case .failed(let msg):
+            return OpenClashEntry(date: Date(), snapshot: .placeholder, isLoadedFromHost: false, loadErrorMessage: msg)
         }
     }
 
+    func getSnapshot(in context: Context, completion: @escaping (OpenClashEntry) -> Void) {
+        completion(makeEntry())
+    }
+
     func getTimeline(in context: Context, completion: @escaping (Timeline<OpenClashEntry>) -> Void) {
-        let snap = SharedSnapshotStore.load()
-        let entry = OpenClashEntry(
-            date: snap?.updatedAt ?? Date(),
-            snapshot: snap ?? .placeholder,
-            isLoadedFromHost: snap != nil
-        )
+        let entry = makeEntry()
         let next = Calendar.current.date(byAdding: .minute, value: 5, to: Date()) ?? Date().addingTimeInterval(300)
         completion(Timeline(entries: [entry], policy: .after(next)))
     }
@@ -113,7 +116,7 @@ struct OpenClashNativeWidgetView: View {
                 )
             }
 
-            Link(destination: SharedSnapshotStore.refreshURL) {
+            Link(destination: SharedSnapshotStore.refreshURL(token: snap.actionToken)) {
                 Image(systemName: "arrow.clockwise")
                     .font(.system(size: 10.5, weight: .semibold))
                     .frame(width: 21, height: 21)
@@ -187,12 +190,21 @@ struct OpenClashNativeWidgetView: View {
     @ViewBuilder
     private var contentBody: some View {
         if !entry.isLoadedFromHost {
-            emptyBox(
-                icon: "bolt.shield",
-                title: "等待 OpenClashWidget 宿主运行",
-                subtitle: "点击此处打开菜单栏设置并同步实时分流状态",
-                url: SharedSnapshotStore.openMenuURL
-            )
+            if let err = entry.loadErrorMessage {
+                emptyBox(
+                    icon: "exclamationmark.triangle",
+                    title: "读取状态快照失败",
+                    subtitle: "点击打开宿主刷新（\(err)）",
+                    url: SharedSnapshotStore.openMenuURL
+                )
+            } else {
+                emptyBox(
+                    icon: "bolt.shield",
+                    title: "等待 OpenClashWidget 宿主运行",
+                    subtitle: "点击此处打开菜单栏设置并同步实时分流状态",
+                    url: SharedSnapshotStore.openMenuURL
+                )
+            }
         } else if snap.overallStatusRaw == "standby" {
             emptyBox(
                 icon: "moon.zzz.fill",
@@ -223,17 +235,8 @@ struct OpenClashNativeWidgetView: View {
         }
     }
 
-    private func purityColor(_ levelRaw: String) -> Color {
-        switch levelRaw {
-        case "clean": return Color(red: 0.19, green: 0.82, blue: 0.35)
-        case "hosting": return Color(red: 1.0, green: 0.72, blue: 0.16)
-        case "risk", "proxy": return Color(red: 1.0, green: 0.27, blue: 0.23)
-        default: return .secondary
-        }
-    }
-
     private func purityPill(_ purity: IPPurityInfo) -> some View {
-        let c = purityColor(purity.levelRaw)
+        let c = PurityClassifier.color(for: purity.levelRaw)
         return Text(purity.shortBadgeText)
             .font(.system(size: 10, weight: .semibold))
             .foregroundStyle(isFullColor ? c : .primary)
@@ -319,7 +322,7 @@ struct OpenClashNativeWidgetView: View {
                 HStack(spacing: 5) {
                     ForEach(visibleCandidates, id: \.self) { candidate in
                         let isSelected = (candidate == group.selectedChild)
-                        Link(destination: SharedSnapshotStore.selectURL(group: group.groupName, node: candidate)) {
+                        Link(destination: SharedSnapshotStore.selectURL(group: group.groupName, node: candidate, token: snap.actionToken)) {
                             HStack(spacing: 3) {
                                 if isSelected && !isFullColor {
                                     Image(systemName: "checkmark")
@@ -363,21 +366,10 @@ struct OpenClashNativeWidgetView: View {
                 .fill(statusColor(raw))
                 .frame(width: max(7, size - 3), height: max(7, size - 3))
         } else {
-            Image(systemName: statusSymbol(raw))
+            Image(systemName: HealthStatus.fromRaw(raw).symbolName)
                 .font(.system(size: size, weight: .semibold))
                 .foregroundStyle(raw == "standby" || raw == "offline" ? secondaryTextColor : .primary)
                 .frame(width: size + 1, height: size + 1)
-        }
-    }
-
-    private func statusSymbol(_ raw: String) -> String {
-        switch raw {
-        case "healthy": return "checkmark.circle.fill"
-        case "slow": return "exclamationmark.triangle.fill"
-        case "error": return "xmark.octagon.fill"
-        case "direct": return "arrow.right.circle"
-        case "standby": return "moon.circle"
-        default: return "slash.circle"
         }
     }
 
@@ -463,7 +455,7 @@ struct OpenClashNativeWidgetView: View {
 
     private var footerRow: some View {
         HStack(spacing: 6) {
-            Text("更新于 \(Self.timeFormatter.string(from: snap.updatedAt))")
+            Text("更新于 \(SharedFormatters.hmsString(from: snap.updatedAt))")
                 .font(.system(size: 9.5, weight: .medium, design: .monospaced))
                 .foregroundStyle(secondaryTextColor)
             if let ver = snap.kernelVersion, !ver.isEmpty {
@@ -486,37 +478,21 @@ struct OpenClashNativeWidgetView: View {
 
     // MARK: - Helpers
 
+    private func statusSymbol(_ raw: String) -> String {
+        HealthStatus.fromRaw(raw).symbolName
+    }
+
     private func statusColor(_ raw: String) -> Color {
-        switch raw {
-        case "healthy": return Color(red: 0.19, green: 0.82, blue: 0.35)
-        case "slow": return Color(red: 1.0, green: 0.72, blue: 0.16)
-        case "error": return Color(red: 1.0, green: 0.27, blue: 0.23)
-        case "direct": return Color(red: 0.25, green: 0.62, blue: 1.0)
-        default: return Color.secondary
-        }
+        HealthStatus.fromRaw(raw).color
     }
 
     private func diagColor(_ raw: String) -> Color {
-        switch raw {
-        case "critical": return Color(red: 1.0, green: 0.27, blue: 0.23)
-        case "warning": return Color(red: 1.0, green: 0.72, blue: 0.16)
-        default: return Color(red: 0.19, green: 0.82, blue: 0.35)
-        }
+        NetworkDiagSeverity.fromRaw(raw).color
     }
 
     private func diagIcon(_ raw: String) -> String {
-        switch raw {
-        case "critical": return "xmark.octagon.fill"
-        case "warning": return "exclamationmark.triangle.fill"
-        default: return "checkmark.shield.fill"
-        }
+        NetworkDiagSeverity.fromRaw(raw).iconName
     }
-
-    private static let timeFormatter: DateFormatter = {
-        let df = DateFormatter()
-        df.dateFormat = "HH:mm:ss"
-        return df
-    }()
 }
 
 struct OpenClashStatusWidget: Widget {

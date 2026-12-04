@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 
-public struct IPPurityInfo: Codable, Equatable {
+public struct IPPurityInfo: Codable, Equatable, Sendable {
     public let ip: String
     public let countryCode: String
     public let city: String
@@ -52,6 +52,7 @@ public struct IPPurityInfo: Codable, Equatable {
         case "clean":
             if ispType.contains("移动") { return "移动" }
             if ispType.contains("商业") { return "商业" }
+            if ispType.contains("教育") { return "教育" }
             return "住宅"
         case "hosting": return "机房"
         case "risk", "proxy": return "风险"
@@ -93,24 +94,9 @@ public struct IPPurityInfo: Codable, Equatable {
         if !ispShort.isEmpty { segs.append(ispShort) }
         return segs.joined(separator: "·")
     }
-
-    public var tooltipText: String {
-        var parts: [String] = ["纯净度：\(levelLabel)"]
-        if !ispType.isEmpty { parts.append("性质：\(ispType)") }
-        if !asn.isEmpty { parts.append("ASN：\(asn)") }
-        else if !isp.isEmpty { parts.append("运营商：\(isp)") }
-        let riskText = riskFlags.isEmpty ? "无" : riskFlags.joined(separator: "、")
-        parts.append("风险标记：\(riskText)")
-        if !countryCode.isEmpty || !city.isEmpty {
-            parts.append("归属：\([countryCode, city].filter { !$0.isEmpty }.joined(separator: " "))")
-        }
-        if !ip.isEmpty { parts.append("出口 IP：\(ip)") }
-        parts.append("（点击立即复测）")
-        return parts.joined(separator: "\n")
-    }
 }
 
-public struct WidgetRuleItem: Codable, Identifiable, Equatable {
+public struct WidgetRuleItem: Codable, Identifiable, Equatable, Sendable {
     public var id: String { groupName }
     public let groupName: String
     public let selectedChild: String
@@ -149,20 +135,38 @@ public struct WidgetRuleItem: Codable, Identifiable, Equatable {
     }
 
     public var delayText: String {
-        let upper = resolvedLeaf.uppercased()
-        if upper == "DIRECT" { return "直连" }
-        if upper == "REJECT" || upper == "REJECT-DROP" { return "拦截" }
-        if let ms = delayMs, ms > 0 { return "\(ms) ms" }
-        switch statusRaw {
-        case "error": return "超时"
-        case "offline": return "离线"
-        case "standby": return "--"
-        default: return "..."
+        ProxyLogic.delayBadgeText(
+            leafName: resolvedLeaf,
+            delayMs: delayMs,
+            status: HealthStatus.fromRaw(statusRaw),
+            untestedPlaceholder: "..."
+        )
+    }
+
+    public func isSubstantiallyEqual(to other: WidgetRuleItem) -> Bool {
+        guard groupName == other.groupName,
+              selectedChild == other.selectedChild,
+              resolvedLeaf == other.resolvedLeaf,
+              isNested == other.isNested,
+              statusRaw == other.statusRaw,
+              quickCandidates == other.quickCandidates,
+              ipPurity?.ip == other.ipPurity?.ip,
+              ipPurity?.levelRaw == other.ipPurity?.levelRaw,
+              ipPurity?.riskFlags == other.ipPurity?.riskFlags else {
+            return false
+        }
+        switch (delayMs, other.delayMs) {
+        case (nil, nil):
+            return true
+        case let (lhs?, rhs?):
+            return abs(lhs - rhs) < 15
+        default:
+            return false
         }
     }
 }
 
-public struct WidgetSnapshot: Codable, Equatable {
+public struct WidgetSnapshot: Codable, Equatable, Sendable {
     public let updatedAt: Date
     public let activeLocation: String
     public let systemLocation: String
@@ -176,7 +180,7 @@ public struct WidgetSnapshot: Codable, Equatable {
     public let hasDNSMissing: Bool
     public let issues: [String]
     public let groups: [WidgetRuleItem]
-    public let ipPurity: IPPurityInfo?
+    public let actionToken: String
 
     public init(
         updatedAt: Date,
@@ -192,7 +196,7 @@ public struct WidgetSnapshot: Codable, Equatable {
         hasDNSMissing: Bool,
         issues: [String],
         groups: [WidgetRuleItem],
-        ipPurity: IPPurityInfo? = nil
+        actionToken: String = ""
     ) {
         self.updatedAt = updatedAt
         self.activeLocation = activeLocation
@@ -207,7 +211,44 @@ public struct WidgetSnapshot: Codable, Equatable {
         self.hasDNSMissing = hasDNSMissing
         self.issues = issues
         self.groups = groups
-        self.ipPurity = ipPurity
+        self.actionToken = actionToken
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+        activeLocation = try c.decodeIfPresent(String.self, forKey: .activeLocation) ?? ""
+        systemLocation = try c.decodeIfPresent(String.self, forKey: .systemLocation) ?? ""
+        followSystemLocation = try c.decodeIfPresent(Bool.self, forKey: .followSystemLocation) ?? true
+        resolvedAPIURL = try c.decodeIfPresent(String.self, forKey: .resolvedAPIURL)
+        kernelVersion = try c.decodeIfPresent(String.self, forKey: .kernelVersion)
+        overallStatusRaw = try c.decodeIfPresent(String.self, forKey: .overallStatusRaw) ?? "standby"
+        lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
+        networkSummary = try c.decodeIfPresent(String.self, forKey: .networkSummary) ?? ""
+        diagSeverityRaw = try c.decodeIfPresent(String.self, forKey: .diagSeverityRaw) ?? "ok"
+        hasDNSMissing = try c.decodeIfPresent(Bool.self, forKey: .hasDNSMissing) ?? false
+        issues = try c.decodeIfPresent([String].self, forKey: .issues) ?? []
+        groups = try c.decodeIfPresent([WidgetRuleItem].self, forKey: .groups) ?? []
+        actionToken = try c.decodeIfPresent(String.self, forKey: .actionToken) ?? ""
+    }
+
+    public func isSubstantiallyEqual(to other: WidgetSnapshot) -> Bool {
+        guard activeLocation == other.activeLocation,
+              systemLocation == other.systemLocation,
+              followSystemLocation == other.followSystemLocation,
+              resolvedAPIURL == other.resolvedAPIURL,
+              kernelVersion == other.kernelVersion,
+              overallStatusRaw == other.overallStatusRaw,
+              lastError == other.lastError,
+              networkSummary == other.networkSummary,
+              diagSeverityRaw == other.diagSeverityRaw,
+              hasDNSMissing == other.hasDNSMissing,
+              issues == other.issues,
+              actionToken == other.actionToken,
+              groups.count == other.groups.count else {
+            return false
+        }
+        return zip(groups, other.groups).allSatisfy { $0.isSubstantiallyEqual(to: $1) }
     }
 
     public static let placeholder = WidgetSnapshot(
@@ -231,7 +272,7 @@ public struct WidgetSnapshot: Codable, Equatable {
                 isNested: false,
                 delayMs: 42,
                 statusRaw: "healthy",
-                quickCandidates: ["自动选择", "香港-01", "日本-01", "美国-01"]
+                quickCandidates: ["自动选择", "香港-01", "日本-01"]
             ),
             WidgetRuleItem(
                 groupName: "AI 服务",
@@ -246,7 +287,7 @@ public struct WidgetSnapshot: Codable, Equatable {
     )
 }
 
-public enum SharedSnapshotStore {
+public enum SharedPaths {
     public static func realUserHomeDirectory() -> URL {
         if let pw = getpwuid(getuid()), let dir = pw.pointee.pw_dir {
             return URL(fileURLWithPath: String(cString: dir), isDirectory: true)
@@ -254,41 +295,80 @@ public enum SharedSnapshotStore {
         return FileManager.default.homeDirectoryForCurrentUser
     }
 
-    public static var snapshotURL: URL {
+    public static var appSupportDirectory: URL {
         realUserHomeDirectory()
             .appendingPathComponent("Library/Application Support/OpenClashWidget", isDirectory: true)
-            .appendingPathComponent("snapshot.json")
     }
 
-    public static func save(_ snapshot: WidgetSnapshot) {
+    /// 独立只读共享子目录，仅存放供沙盒 WidgetKit 扩展读取的 snapshot.json，与宿主配置和密钥完全物理隔离
+    public static var widgetSharedDirectory: URL {
+        appSupportDirectory.appendingPathComponent("WidgetShared", isDirectory: true)
+    }
+}
+
+public enum SnapshotLoadResult: Sendable {
+    case loaded(WidgetSnapshot)
+    case missing
+    case failed(String)
+}
+
+public enum SharedSnapshotStore {
+    public static var snapshotURL: URL {
+        SharedPaths.widgetSharedDirectory.appendingPathComponent("snapshot.json")
+    }
+
+    @discardableResult
+    public static func save(_ snapshot: WidgetSnapshot) -> Bool {
         let url = snapshotURL
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        if let data = try? encoder.encode(snapshot) {
-            try? data.write(to: url, options: .atomic)
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            let data = try encoder.encode(snapshot)
+            try data.write(to: url, options: .atomic)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    public static func loadResult() -> SnapshotLoadResult {
+        let url = snapshotURL
+        do {
+            let data = try Data(contentsOf: url)
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            let snap = try decoder.decode(WidgetSnapshot.self, from: data)
+            return .loaded(snap)
+        } catch let nsError as NSError where nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileReadNoSuchFileError {
+            return .missing
+        } catch {
+            return .failed(error.localizedDescription)
         }
     }
 
     public static func load() -> WidgetSnapshot? {
-        let url = snapshotURL
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        return try? decoder.decode(WidgetSnapshot.self, from: data)
+        if case .loaded(let snap) = loadResult() {
+            return snap
+        }
+        return nil
     }
 
     // MARK: - URL Scheme Helpers
 
-    public static func selectURL(group: String, node: String) -> URL {
+    public static func selectURL(group: String, node: String, token: String = "") -> URL {
         var comps = URLComponents()
         comps.scheme = "openclashwidget"
         comps.host = "select"
-        comps.queryItems = [
+        var items = [
             URLQueryItem(name: "group", value: group),
             URLQueryItem(name: "node", value: node)
         ]
-        return comps.url ?? URL(string: "openclashwidget://open-menu")!
+        if !token.isEmpty {
+            items.append(URLQueryItem(name: "token", value: token))
+        }
+        comps.queryItems = items
+        return comps.url ?? openMenuURL
     }
 
     public static func openGroupURL(group: String) -> URL {
@@ -296,10 +376,19 @@ public enum SharedSnapshotStore {
         comps.scheme = "openclashwidget"
         comps.host = "group"
         comps.queryItems = [URLQueryItem(name: "name", value: group)]
-        return comps.url ?? URL(string: "openclashwidget://open-menu")!
+        return comps.url ?? openMenuURL
     }
 
-    public static var refreshURL: URL { URL(string: "openclashwidget://refresh")! }
+    public static func refreshURL(token: String = "") -> URL {
+        var comps = URLComponents()
+        comps.scheme = "openclashwidget"
+        comps.host = "refresh"
+        if !token.isEmpty {
+            comps.queryItems = [URLQueryItem(name: "token", value: token)]
+        }
+        return comps.url ?? URL(string: "openclashwidget://refresh")!
+    }
+
     public static var settingsURL: URL { URL(string: "openclashwidget://settings")! }
     public static var openMenuURL: URL { URL(string: "openclashwidget://open-menu")! }
 }

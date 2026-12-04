@@ -2,33 +2,60 @@
 
 ![OpenClashWidget Preview](assets/preview-showcase.png)
 
-轻量级 macOS 原生桌面小组件（WidgetKit）+ 顶部菜单栏监控工具，用于实时监控软路由 **OpenClash / Mihomo** 的分流健康状态、Wi-Fi/有线 DNS 与路由状态，并支持一键快速切换节点。
+轻量级 macOS 原生桌面小组件（WidgetKit）+ 顶部菜单栏监控工具，用于实时监控软路由 **OpenClash / Mihomo** 的分流健康状态、各规则出口 IP 纯净度（住宅/机房/风险标记）、Wi-Fi/有线 DNS 与路由健康度，并支持快捷切换节点与代理模式。
 
-> 无需在软路由安装任何额外插件，直接对接 OpenClash 自带的 External Controller REST API；**零 Xcode 依赖**，仅用 macOS 自带 `CommandLineTools` 即可编译打包。
+> 无需在软路由安装任何额外插件，直接对接 OpenClash 自带的 External Controller REST API；**零 Xcode 依赖**，仅用 macOS 自带 `CommandLineTools` 即可编译、运行单元测试并打包。
 
 ## 核心特性
 
-- **macOS 原生 WidgetKit 桌面小组件**：支持中号、大号两种尺寸，桌面右键「编辑小组件」即可添加；专门适配全彩与单色/玻璃态（单色态自动切换 `✓` / `▲` / `✕` 形状图标与高对比度描边）。
-- **零配置自动发现 API**：自动从当前生效 DNS 或默认网关识别软路由 IP（默认端口 `9090`），无需手动填写 IP；支持在设置中自定义端口或手动覆盖。
-- **多分流规则监控与快切**：同时展示多条钉选分流规则的穿透后最终出口节点与延迟（300ms / 800ms / 超时三态）；支持大号小组件一键快切或点击展开菜单栏完整列表。
+- **macOS 原生 WidgetKit 桌面小组件**：
+  - **中号小组件**：展示前 3 条钉选分流规则、实时延迟、纯净度短胶囊与 DNS 诊断条；点击条目可展开菜单栏定位到该规则。
+  - **大号小组件**：展示前 4 条分流规则，每条附带 3 个高频节点一键快切按钮与底部时间戳/内核版本。
+  - **全彩与单色/玻璃态自适应**：单色态自动切换 `✓` / `▲` / `✕` / `→` 形状图标与高对比度描边，避免白底白字。
+- **按分流规则探测出口 IP 纯净度（全链路 HTTPS）**：
+  - 自动识别默认出口与 AI / Discord / Cloudflare 等专属分流组的真实落地 IP、ASN、运营商性质（住宅 / 移动 / 商业 / 机房托管）与风险标记（代理/VPN、高滥用风险、Tor 出口），并自动过滤 `CN` 直连回包防止误判。
+  - 菜单栏弹窗点击纯净度胶囊可展开完整 ASN/归属地/出口 IP、一键复制或立即复测；可在设置页随时关闭。
+- **多分流规则监控、模式切换与节点快切**：
+  - 支持在菜单栏弹窗顶部一键切换 OpenClash 运行模式（**规则 / 全局 / 直连**）。
+  - 自动递归穿透嵌套策略组，显示最终实际落地节点与延迟三态（`< 300 ms` 绿色健康、`300–800 ms` 橙色偏慢、`> 800 ms` 或超时红色异常）。
+  - 展开候选列表支持**自由拖动排序**（按分组持久保存、可一键重置），候选数超过 15 个时自动出现搜索框，手动测速默认测前 24 项。
+- **零配置自动发现 API（兼容 Tailscale / 旁路由）**：
+  - 按「系统默认网关 → 活跃物理网卡路由/DNS → 全局内网 DNS → 手动地址」顺序并发探测软路由 `9090` 端口，自动排除 Tailscale MagicDNS（`100.100.100.100`）与 Fake-IP（`198.18.0.0/15`）。
 - **自适应顶部菜单栏状态图标**（右键可多选监控规则）：
-  - **1 个规则**：探照灯样式（核心亮灯 + 双层柔和光晕）
+  - **1 个规则**：探照灯样式（核心亮灯 + 柔和光晕）
   - **2–3 个规则**：极窄竖向迷你红绿灯（宽仅 `9.5 pt`）
-  - **4 个及以上**：水平短横线紧凑堆叠（多列自动左右均分）
-- **macOS 系统网络位置同步**：自动同步系统 Network Locations（不同网络环境独立保存 API/Secret/钉选规则），支持跟随系统位置自动切换或一键切换系统位置。
-- **Wi-Fi / 有线 DNS 与路由体检**：实时监测全局与活跃网卡的网关和生效 DNS，发生 **DNS 丢失** 时立即红条告警、菜单栏显示红色 `!` 徽章并推送系统通知。
-- **低占用与按需测速**：后台默认 10 秒轻量轮询，仅对各展示规则当前正在使用的去重节点测速；弹窗与设置页关闭即释放内存。
-- **自定义排序**：自动测速/智能优选组排前、单独底层节点排后，支持在设置页自定义「置顶关键词」以及**自由拖拽调整地区顺序**（默认 `SG → HK → US → JP → TW`）。
+  - **4 个及以上**：多列紧凑短横线堆叠
+- **macOS 系统网络位置同步**：为每个 Network Location 独立保存 API 地址、Secret 与钉选规则；可在弹窗顶部下拉菜单跟随系统位置或一键切换系统网络位置（无多位置时默认使用 `Automatic`）。
+- **Wi-Fi / 有线 DNS 与路由体检**：
+  - 当系统主解析器无可用 DNS 服务器或活跃物理网卡缺少生效 DNS（即 **DNS 丢失**）时，立即显示红条告警、菜单栏红底 `!` 徽章并发送系统通知（需在首次弹窗时授予通知权限），支持一键打开系统网络设置或重载当前位置。
+- **Web 后台快捷入口与手动更新检查**：
+  - 内置 OpenClash LuCI（自动走 80 端口）、Zashboard、MetaCubeXD 三种后台预设；支持在设置页或右键菜单手动检查 GitHub Releases 更新（含域名白名单、SHA-256 摘要校验与代码签名核验）。
 
 ## 系统要求
 
-- macOS 14.0+（Apple Silicon；Intel Mac 可从源码本机编译）
-- 软路由已开启 OpenClash External Controller（默认端口 `9090`）
+- **macOS 14.0+**（预编译包为 Apple Silicon；Intel Mac 可从源码本机编译）
+- 软路由已开启 OpenClash **External Controller**（OpenClash 插件设置 → 外部控制，默认端口 `9090`，监听地址需允许局域网访问如 `0.0.0.0:9090`，并记下页面中的访问密钥 `Secret`）
 - 源码编译需安装 Xcode Command Line Tools（`xcode-select --install`）
 
 ## 安装与使用
 
-### 方式一：源码一键编译安装（推荐）
+### 方式一：下载 GitHub Release 预编译包（推荐）
+
+1. 前往 [GitHub Releases](https://github.com/Chowjw-Vibecode/openclash-widget/releases) 下载最新版 `OpenClashWidget-<version>-macos-arm64.zip` 并解压。
+2. 将 `OpenClashWidget.app` 拖入 `/Applications` 文件夹。
+3. 在终端执行以下命令（清除 ad-hoc 签名隔离属性、向系统注册 WidgetKit 扩展并启动应用）：
+
+```bash
+xattr -cr /Applications/OpenClashWidget.app
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f /Applications/OpenClashWidget.app
+pluginkit -a /Applications/OpenClashWidget.app/Contents/PlugIns/OpenClashWidgetExtension.appex
+pluginkit -e use -i io.github.openclashwidget.widget
+open -n /Applications/OpenClashWidget.app
+```
+
+> 开机自启（写入 `~/Library/LaunchAgents/io.github.openclashwidget.plist`）默认**不会**由安装命令自动开启，可在应用「设置」底部按需勾选「开机自启」。
+
+### 方式二：从源码一键编译安装
 
 ```bash
 git clone https://github.com/Chowjw-Vibecode/openclash-widget.git openclash-widget
@@ -36,44 +63,49 @@ cd openclash-widget
 ./scripts/install.sh
 ```
 
-### 方式二：下载 GitHub Release 预编译包
-
-1. 从 Releases 下载 `OpenClashWidget-<version>-macos-arm64.zip` 并解压得到 `OpenClashWidget.app`。
-2. 在终端执行（用于清除 macOS 隔离属性、安装到 `/Applications` 并注册系统原生小组件扩展）：
-
-```bash
-./scripts/install.sh /path/to/OpenClashWidget.app
-```
-
-> 若只下载了 `.app` 没有脚本，手动将其拖入 `/Applications` 后执行：
-> ```bash
-> xattr -cr /Applications/OpenClashWidget.app
-> pluginkit -a /Applications/OpenClashWidget.app/Contents/PlugIns/OpenClashWidgetExtension.appex
-> pluginkit -e use -i io.github.openclashwidget.widget
-> open /Applications/OpenClashWidget.app
-> ```
+> `./scripts/install.sh` 会自动执行：release 编译 → 运行全部单元测试 → ad-hoc 签名并复制到 `/Applications/OpenClashWidget.app` → 注册 WidgetKit 扩展 → 自动启动应用。
 
 ### 首次配置
 
-1. 点击顶部菜单栏状态图标，点右上角齿轮打开 **设置**。
-2. 工具已自动识别当前 DNS/网关对应的 OpenClash 地址；如果软路由设置了 Secret，填入一次并点 **测试连接并拉取分流组**，即可勾选桌面展示的分流规则、调整地区拖拽顺序与置顶关键词。
-3. 在桌面空白处 **右键 → 编辑小组件 → 搜索 `OpenClash`**，将中号或大号小组件拖到桌面即可。
+1. 应用启动后出现在顶部菜单栏，点击状态图标 → 点击右上角齿轮进入 **设置**。
+2. 工具会自动从当前局域网网关/DNS 识别软路由地址；若自动识别未命中（如非默认端口或跨网段），取消勾选「自动识别」并手动填写地址即可（非局域网地址建议使用 HTTPS）。
+3. 填入 OpenClash `Secret` 后点击 **测试连接并拉取分流组**，勾选希望展示在桌面与状态栏的分流规则并保存。
+4. 在桌面空白处 **右键 → 编辑小组件 → 搜索 `OpenClash`**，拖出中号或大号小组件即可。
 
-## 打包发布包（维护者）
+## 隐私与安全机制
+
+- **严格 ATS（仅局域网允许 HTTP）**：应用仅开启 `NSAllowsLocalNetworking` 用于直连局域网软路由控制端，**未开启**全局 `NSAllowsArbitraryLoads`；所有公网请求强制走 HTTPS。
+- **本地密钥与沙盒物理隔离**：为避免 ad-hoc 签名重建后反复弹出 macOS Keychain 授权框，各网络位置的 `Secret` 保存于仅当前用户可读写（`0600` 原子创建）的 `~/Library/Application Support/OpenClashWidget/.secrets.json`；沙盒小组件扩展的只读权限严格收窄至独立的 `WidgetShared/` 子目录，无法访问宿主的配置文件与密钥文件。
+- **URL Scheme 防劫持令牌**：每次启动生成随机进程令牌写入快照，小组件的切节点与刷新回调必须携带匹配令牌并命中当前候选白名单。
+- **透明外联清单**：
+  - **局域网直连**：`http://<软路由IP>:9090`（绝不经过系统代理）。
+  - **出口 IP 纯净度探测（仅在开启「IP 纯净度」且非直连模式时按 5 分钟周期触发，可随时关闭）**：经由当前代理访问 `cloudflare.com` / `claude.ai` / `chatgpt.com` / `discord.com` 的 `/cdn-cgi/trace` 获取真实落地 IP，并通过 HTTPS 查询 `ipwho.is`、`ipinfo.io` 及可选增强源 `api.ipapi.is`（429/5xx 自动熔断退避）。
+  - **版本检查**：仅在用户**手动点击**「检查更新」时请求 GitHub Releases，永不后台静默上报。
+
+## 维护者构建与测试
 
 ```bash
+# 仅运行单元测试（零 Xcode 依赖）
+swift run OpenClashWidgetTests
+
+# 编译、运行单测并生成本机架构 Release 压缩包与 SHA-256 校验文件
+# 版本号与构建号定义在 scripts/build_app.sh 顶部 VERSION / BUILD_VERSION
 ./scripts/build_app.sh --zip
-# 产物输出至 dist/OpenClashWidget-<version>-macos-<arch>.zip
+# 产物输出至：
+#   dist/OpenClashWidget-<version>-macos-<arch>.zip
+#   dist/OpenClashWidget-<version>-macos-<arch>.zip.sha256
 ```
 
 ## 卸载
 
 ```bash
 pkill -x OpenClashWidget || true
+pkill -x OpenClashWidgetExtension || true
 pluginkit -r /Applications/OpenClashWidget.app/Contents/PlugIns/OpenClashWidgetExtension.appex || true
 rm -rf /Applications/OpenClashWidget.app
 rm -f ~/Library/LaunchAgents/io.github.openclashwidget.plist
-# 如需一并删除配置与本地密钥：
+rm -rf /tmp/OpenClashWidgetBuild /tmp/OpenClashWidgetSelfUpdate
+# 如需一并删除配置、快照与本地密钥：
 # rm -rf ~/Library/Application\ Support/OpenClashWidget
 ```
 

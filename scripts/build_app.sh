@@ -6,7 +6,8 @@ APP_NAME="OpenClashWidget"
 EXT_NAME="OpenClashWidgetExtension"
 BUNDLE_ID="io.github.openclashwidget"
 EXT_BUNDLE_ID="io.github.openclashwidget.widget"
-VERSION="1.2.5"
+VERSION="1.2.6"
+BUILD_VERSION="6"
 
 BUILD_DIR="/tmp/OpenClashWidgetBuild"
 APP_BUNDLE="$BUILD_DIR/$APP_NAME.app"
@@ -31,10 +32,16 @@ swift build -c release
 BIN_DIR="$(swift build -c release --show-bin-path)"
 APP_BIN="$BIN_DIR/$APP_NAME"
 EXT_BIN="$BIN_DIR/$EXT_NAME"
+TEST_BIN="$BIN_DIR/OpenClashWidgetTests"
 
 if [[ ! -f "$APP_BIN" || ! -f "$EXT_BIN" ]]; then
     echo "Error: compiled binaries not found in $BIN_DIR" >&2
     exit 1
+fi
+
+if [[ -x "$TEST_BIN" ]]; then
+    echo "==> Running unit tests..."
+    "$TEST_BIN"
 fi
 
 echo "==> Assembling $APP_BUNDLE..."
@@ -71,7 +78,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << EOF
     <key>CFBundleShortVersionString</key>
     <string>$VERSION</string>
     <key>CFBundleVersion</key>
-    <string>3</string>
+    <string>$BUILD_VERSION</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSUIElement</key>
@@ -93,8 +100,6 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << EOF
     </array>
     <key>NSAppTransportSecurity</key>
     <dict>
-        <key>NSAllowsArbitraryLoads</key>
-        <true/>
         <key>NSAllowsLocalNetworking</key>
         <true/>
     </dict>
@@ -129,7 +134,7 @@ cat > "$EXT_BUNDLE/Contents/Info.plist" << EOF
     <key>CFBundleShortVersionString</key>
     <string>$VERSION</string>
     <key>CFBundleVersion</key>
-    <string>3</string>
+    <string>$BUILD_VERSION</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>NSExtension</key>
@@ -150,7 +155,7 @@ cat > "$EXT_ENTITLEMENTS" << 'EOF'
     <true/>
     <key>com.apple.security.temporary-exception.files.home-relative-path.read-only</key>
     <array>
-        <string>/Library/Application Support/OpenClashWidget/</string>
+        <string>/Library/Application Support/OpenClashWidget/WidgetShared/</string>
     </array>
 </dict>
 </plist>
@@ -167,7 +172,9 @@ if [[ "$DO_ZIP" == true ]]; then
     ZIP_PATH="$ROOT_DIR/dist/${APP_NAME}-${VERSION}-macos-${ARCH}.zip"
     rm -f "$ZIP_PATH"
     ditto -c -k --sequesterRsrc --keepParent "$APP_BUNDLE" "$ZIP_PATH"
+    shasum -a 256 "$ZIP_PATH" | awk '{print $1}' > "${ZIP_PATH}.sha256"
     echo "==> Release archive created: $ZIP_PATH"
+    echo "==> SHA-256 checksum saved: ${ZIP_PATH}.sha256"
 fi
 
 if [[ "$DO_INSTALL" == true ]]; then

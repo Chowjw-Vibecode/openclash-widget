@@ -1,18 +1,25 @@
 import Foundation
 import Network
+import SharedKit
 
 final class SystemNetworkMonitor {
     private let pathMonitor = NWPathMonitor()
     private let monitorQueue = DispatchQueue(label: "io.github.openclashwidget.netmonitor")
     private var debounceWorkItem: DispatchWorkItem?
-    var onNetworkChanged: (() -> Void)?
+    private var onNetworkChangedHandler: (@Sendable () -> Void)?
+
+    func setOnNetworkChanged(_ handler: @escaping @Sendable () -> Void) {
+        monitorQueue.async { [weak self] in
+            self?.onNetworkChangedHandler = handler
+        }
+    }
 
     func start() {
         pathMonitor.pathUpdateHandler = { [weak self] _ in
             guard let self else { return }
             self.debounceWorkItem?.cancel()
             let item = DispatchWorkItem { [weak self] in
-                self?.onNetworkChanged?()
+                self?.onNetworkChangedHandler?()
             }
             self.debounceWorkItem = item
             self.monitorQueue.asyncAfter(deadline: .now() + 1.2, execute: item)
@@ -21,7 +28,11 @@ final class SystemNetworkMonitor {
     }
 
     func stop() {
-        debounceWorkItem?.cancel()
+        monitorQueue.async { [weak self] in
+            self?.debounceWorkItem?.cancel()
+            self?.debounceWorkItem = nil
+            self?.onNetworkChangedHandler = nil
+        }
         pathMonitor.cancel()
     }
 
@@ -42,7 +53,7 @@ final class SystemNetworkMonitor {
             DispatchQueue.global(qos: .utility).async {
                 autoreleasepool {
                     let dnsOut = Self.runProcess("/usr/sbin/scutil", ["--dns"]).stdout
-                    let (globalDNS, _) = Self.parseScutilDNS(dnsOut)
+                    let (globalDNS, _) = NetworkOutputParsers.parseScutilDNS(dnsOut)
                     continuation.resume(returning: globalDNS)
                 }
             }
@@ -58,12 +69,13 @@ final class SystemNetworkMonitor {
                     return
                 }
 
-                // 如果需要管理员权限，走标准 macOS 系统授权弹窗
-                let escaped = locationName
-                    .replacingOccurrences(of: "\\", with: "\\\\")
-                    .replacingOccurrences(of: "\"", with: "\\\"")
-                let script = "do shell script \"/usr/sbin/scselect \\\"\(escaped)\\\"\" with administrator privileges"
-                let auth = Self.runProcess("/usr/bin/osascript", ["-e", script])
+                // 通过 argv + AppleScript 原生 quoted form of 传递参数，彻底杜绝 shell 提权命令注入
+                let script = """
+                on run argv
+                    do shell script "/usr/sbin/scselect " & quoted form of (item 1 of argv) with administrator privileges
+                end run
+                """
+                let auth = Self.runProcess("/usr/bin/osascript", ["-e", script, "--", locationName], timeout: 30.0)
                 if auth.exitCode == 0 {
                     continuation.resume(returning: (true, "已切换系统网络位置到 \(locationName)"))
                 } else {
@@ -85,17 +97,14 @@ final class SystemNetworkMonitor {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
 
-        // Default route
         let routeOut = runProcess("/sbin/route", ["-n", "get", "default"])
-        let (defaultGateway, defaultInterface) = parseDefaultRoute(routeOut.stdout)
+        let (defaultGateway, defaultInterface) = NetworkOutputParsers.parseDefaultRoute(routeOut.stdout)
 
-        // scutil --dns
         let dnsOut = runProcess("/usr/sbin/scutil", ["--dns"]).stdout
-        let (globalDNS, scopedDNSByDevice) = parseScutilDNS(dnsOut)
+        let (globalDNS, scopedDNSByDevice) = NetworkOutputParsers.parseScutilDNS(dnsOut)
 
-        // Services & hardware ports
         let orderOut = runProcess("/usr/sbin/networksetup", ["-listnetworkserviceorder"]).stdout
-        let services = parseNetworkServiceOrder(orderOut)
+        let services = NetworkOutputParsers.parseNetworkServiceOrder(orderOut)
 
         var interfaces: [NetworkInterfaceDiag] = []
         for svc in services {
@@ -112,7 +121,7 @@ final class SystemNetworkMonitor {
 
             let ifconfigOut = runProcess("/sbin/ifconfig", [svc.device]).stdout
             let isActive = ifconfigOut.contains("status: active")
-            let ipFromIfconfig = parseIPv4(from: ifconfigOut)
+            let ipFromIfconfig = NetworkOutputParsers.parseIPv4(from: ifconfigOut)
 
             var ipAddress = ipFromIfconfig
             var router: String? = nil
@@ -121,12 +130,12 @@ final class SystemNetworkMonitor {
 
             if isActive {
                 let infoOut = runProcess("/usr/sbin/networksetup", ["-getinfo", svc.serviceName]).stdout
-                let parsedInfo = parseServiceInfo(infoOut)
+                let parsedInfo = NetworkOutputParsers.parseServiceInfo(infoOut)
                 if ipAddress == nil { ipAddress = parsedInfo.ip }
                 router = parsedInfo.router
 
                 let dnsSrvOut = runProcess("/usr/sbin/networksetup", ["-getdnsservers", svc.serviceName]).stdout
-                manualDNS = parseManualDNS(dnsSrvOut)
+                manualDNS = NetworkOutputParsers.parseManualDNS(dnsSrvOut)
 
                 if let scoped = scopedDNSByDevice[svc.device], !scoped.isEmpty {
                     effectiveDNS = scoped
@@ -162,7 +171,6 @@ final class SystemNetworkMonitor {
             }
         }
 
-        // Deduplicate by device (keep active / first)
         var seenDevices = Set<String>()
         interfaces = interfaces.filter { item in
             if seenDevices.contains(item.device) { return false }
@@ -170,7 +178,6 @@ final class SystemNetworkMonitor {
             return true
         }
 
-        // Evaluate issues
         var issues: [String] = []
         var severity: NetworkDiagSeverity = .ok
 
@@ -219,164 +226,7 @@ final class SystemNetworkMonitor {
         )
     }
 
-    // MARK: - Parsers
-
-    private struct RawService {
-        let serviceName: String
-        let hardwarePort: String
-        let device: String
-        let disabled: Bool
-    }
-
-    private static func parseNetworkServiceOrder(_ text: String) -> [RawService] {
-        var result: [RawService] = []
-        let lines = text.components(separatedBy: .newlines)
-        var i = 0
-        while i < lines.count {
-            let line = lines[i].trimmingCharacters(in: .whitespaces)
-            if line.hasPrefix("("), let closeIdx = line.firstIndex(of: ")") {
-                let prefixContent = line[line.index(after: line.startIndex)..<closeIdx]
-                let disabled = prefixContent.contains("*")
-                let name = line[line.index(after: closeIdx)...].trimmingCharacters(in: .whitespaces)
-                if !name.isEmpty, i + 1 < lines.count {
-                    let nextLine = lines[i + 1].trimmingCharacters(in: .whitespaces)
-                    if nextLine.hasPrefix("(Hardware Port:") {
-                        let hw = extractBetween(nextLine, start: "Hardware Port:", end: ", Device:") ?? ""
-                        let dev = extractBetween(nextLine, start: "Device:", end: ")") ?? ""
-                        result.append(RawService(
-                            serviceName: name,
-                            hardwarePort: hw.trimmingCharacters(in: .whitespaces),
-                            device: dev.trimmingCharacters(in: .whitespaces),
-                            disabled: disabled
-                        ))
-                        i += 2
-                        continue
-                    }
-                }
-            }
-            i += 1
-        }
-        return result
-    }
-
-    private static func extractBetween(_ text: String, start: String, end: String) -> String? {
-        guard let startRange = text.range(of: start) else { return nil }
-        let afterStart = text[startRange.upperBound...]
-        guard let endRange = afterStart.range(of: end) else { return nil }
-        return String(afterStart[..<endRange.lowerBound])
-    }
-
-    private static func parseDefaultRoute(_ text: String) -> (gateway: String?, interface: String?) {
-        var gw: String?
-        var iface: String?
-        for line in text.components(separatedBy: .newlines) {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.hasPrefix("gateway:") {
-                gw = trimmed.replacingOccurrences(of: "gateway:", with: "").trimmingCharacters(in: .whitespaces)
-            } else if trimmed.hasPrefix("interface:") {
-                iface = trimmed.replacingOccurrences(of: "interface:", with: "").trimmingCharacters(in: .whitespaces)
-            }
-        }
-        return (gw, iface)
-    }
-
-    private static func parseScutilDNS(_ text: String) -> (global: [String], scoped: [String: [String]]) {
-        var globalDNS: [String] = []
-        var scopedDNS: [String: [String]] = [:]
-
-        let sections = text.components(separatedBy: "DNS configuration (for scoped queries)")
-        let globalSection = sections.first ?? ""
-        let scopedSection = sections.count > 1 ? sections[1] : ""
-
-        // Parse global default resolvers (those without a specific domain)
-        let globalBlocks = globalSection.components(separatedBy: "resolver #").dropFirst()
-        for block in globalBlocks {
-            let lines = block.components(separatedBy: .newlines)
-            let hasDomain = lines.contains { $0.trimmingCharacters(in: .whitespaces).hasPrefix("domain") }
-            if hasDomain { continue }
-            for line in lines {
-                let trimmed = line.trimmingCharacters(in: .whitespaces)
-                if trimmed.hasPrefix("nameserver["), let colon = trimmed.firstIndex(of: ":") {
-                    let ip = trimmed[trimmed.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-                    if !ip.isEmpty && !globalDNS.contains(ip) {
-                        globalDNS.append(ip)
-                    }
-                }
-            }
-        }
-
-        // Parse scoped resolvers per device
-        let scopedBlocks = scopedSection.components(separatedBy: "resolver #").dropFirst()
-        for block in scopedBlocks {
-            let lines = block.components(separatedBy: .newlines)
-            var nameservers: [String] = []
-            var devName: String?
-            for line in lines {
-                let trimmed = line.trimmingCharacters(in: .whitespaces)
-                if trimmed.hasPrefix("nameserver["), let colon = trimmed.firstIndex(of: ":") {
-                    let ip = trimmed[trimmed.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-                    if !ip.isEmpty { nameservers.append(ip) }
-                } else if trimmed.hasPrefix("if_index"),
-                          let openParen = trimmed.firstIndex(of: "("),
-                          let closeParen = trimmed.firstIndex(of: ")"),
-                          openParen < closeParen {
-                    devName = String(trimmed[trimmed.index(after: openParen)..<closeParen])
-                }
-            }
-            if let dev = devName, !nameservers.isEmpty {
-                var existing = scopedDNS[dev] ?? []
-                for ns in nameservers where !existing.contains(ns) {
-                    existing.append(ns)
-                }
-                scopedDNS[dev] = existing
-            }
-        }
-
-        return (globalDNS, scopedDNS)
-    }
-
-    private static func parseIPv4(from ifconfigOut: String) -> String? {
-        for line in ifconfigOut.components(separatedBy: .newlines) {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.hasPrefix("inet ") {
-                let parts = trimmed.split(separator: " ")
-                if parts.count >= 2 {
-                    let ip = String(parts[1])
-                    if ip != "127.0.0.1" { return ip }
-                }
-            }
-        }
-        return nil
-    }
-
-    private static func parseServiceInfo(_ text: String) -> (ip: String?, router: String?) {
-        var ip: String?
-        var router: String?
-        for line in text.components(separatedBy: .newlines) {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.hasPrefix("IP address:") {
-                let val = trimmed.replacingOccurrences(of: "IP address:", with: "").trimmingCharacters(in: .whitespaces)
-                if !val.isEmpty && val != "none" { ip = val }
-            } else if trimmed.hasPrefix("Router:") {
-                let val = trimmed.replacingOccurrences(of: "Router:", with: "").trimmingCharacters(in: .whitespaces)
-                if !val.isEmpty && val != "none" { router = val }
-            }
-        }
-        return (ip, router)
-    }
-
-    private static func parseManualDNS(_ text: String) -> [String] {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.contains("There aren't any DNS Servers") || trimmed.isEmpty {
-            return []
-        }
-        return trimmed
-            .components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty && !$0.contains(" ") }
-    }
-
-    // MARK: - Process Runner
+    // MARK: - Process Runner (Deadlock-Free + Timeout Watchdog + Locale-Invariant)
 
     private struct ProcessResult {
         let exitCode: Int32
@@ -384,10 +234,15 @@ final class SystemNetworkMonitor {
         let stderr: String
     }
 
-    private static func runProcess(_ launchPath: String, _ arguments: [String]) -> ProcessResult {
+    private static func runProcess(_ launchPath: String, _ arguments: [String], timeout: TimeInterval = 5.0) -> ProcessResult {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: launchPath)
         process.arguments = arguments
+        process.environment = [
+            "LC_ALL": "C",
+            "LANG": "C",
+            "PATH": "/usr/sbin:/sbin:/usr/bin:/bin"
+        ]
 
         let outPipe = Pipe()
         let errPipe = Pipe()
@@ -396,13 +251,40 @@ final class SystemNetworkMonitor {
 
         do {
             try process.run()
+
+            // 超时看门狗：防止子进程挂起永久锁死轮询
+            let watchdog = DispatchWorkItem { [weak process] in
+                guard let process, process.isRunning else { return }
+                process.terminate()
+            }
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: watchdog)
+
+            // 必须在 waitUntilExit() 之前并发排空 stdout/stderr，消除 64KB 管道缓冲死锁
+            final class DataBox: @unchecked Sendable { var data = Data() }
+            let outBox = DataBox()
+            let errBox = DataBox()
+            let group = DispatchGroup()
+
+            group.enter()
+            DispatchQueue.global(qos: .utility).async {
+                outBox.data = outPipe.fileHandleForReading.readDataToEndOfFile()
+                group.leave()
+            }
+
+            group.enter()
+            DispatchQueue.global(qos: .utility).async {
+                errBox.data = errPipe.fileHandleForReading.readDataToEndOfFile()
+                group.leave()
+            }
+
             process.waitUntilExit()
-            let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            group.wait()
+            watchdog.cancel()
+
             return ProcessResult(
                 exitCode: process.terminationStatus,
-                stdout: String(data: outData, encoding: .utf8) ?? "",
-                stderr: String(data: errData, encoding: .utf8) ?? ""
+                stdout: String(data: outBox.data, encoding: .utf8) ?? "",
+                stderr: String(data: errBox.data, encoding: .utf8) ?? ""
             )
         } catch {
             return ProcessResult(exitCode: -1, stdout: "", stderr: error.localizedDescription)

@@ -1,4 +1,5 @@
 import Foundation
+import SharedKit
 
 enum OpenClashAPIError: LocalizedError {
     case invalidURL
@@ -21,7 +22,7 @@ enum OpenClashAPIError: LocalizedError {
     }
 }
 
-final class OpenClashClient {
+final class OpenClashClient: Sendable {
     private let session: URLSession
 
     init() {
@@ -87,11 +88,11 @@ final class OpenClashClient {
             throw OpenClashAPIError.invalidURL
         }
         let data = try await perform(makeRequest(url: url, secret: secret))
-        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let mode = json["mode"] as? String {
-            return mode.lowercased()
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let mode = json["mode"] as? String else {
+            throw OpenClashAPIError.decodingError
         }
-        return "rule"
+        return mode.lowercased()
     }
 
     func setMode(_ mode: String, baseURL: String, secret: String) async throws {
@@ -109,11 +110,11 @@ final class OpenClashClient {
             throw OpenClashAPIError.invalidURL
         }
         let data = try await perform(makeRequest(url: url, secret: secret))
-        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let version = json["version"] as? String {
-            return version
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let version = json["version"] as? String else {
+            throw OpenClashAPIError.decodingError
         }
-        return "OpenClash"
+        return version
     }
 
     func fetchProxies(baseURL: String, secret: String) async throws -> (proxies: [String: ProxyNodeInfo], orderedGroups: [String]) {
@@ -141,7 +142,6 @@ final class OpenClashClient {
             result[name] = ProxyNodeInfo(name: name, type: type, now: now, all: all, lastDelay: lastDelay)
         }
 
-        // 优先使用 GLOBAL 中的顺序，过滤出策略组
         var ordered: [String] = []
         if let globalGroup = result["GLOBAL"] {
             for candidate in globalGroup.all {
@@ -150,7 +150,6 @@ final class OpenClashClient {
                 }
             }
         }
-        // 补全可能未在 GLOBAL 中列出的策略组
         let existing = Set(ordered)
         let extra = result.values
             .filter { $0.isSelectableGroup && $0.name != "GLOBAL" && !existing.contains($0.name) }
@@ -168,8 +167,7 @@ final class OpenClashClient {
     }
 
     func testDelay(nodeName: String, baseURL: String, secret: String, testURL: String, timeoutMs: Int = 2000) async -> Int? {
-        let upper = nodeName.uppercased()
-        if upper == "DIRECT" || upper == "REJECT" || upper == "REJECT-DROP" || upper == "PASS" {
+        if ProxyLogic.isSpecialNode(nodeName) {
             return nil
         }
 
@@ -198,14 +196,11 @@ final class OpenClashClient {
     }
 
     func testDelays(nodeNames: [String], baseURL: String, secret: String, testURL: String, timeoutMs: Int = 2000) async -> [String: Int?] {
-        let uniqueNames = Array(Set(nodeNames)).filter { name in
-            let u = name.uppercased()
-            return u != "DIRECT" && u != "REJECT" && u != "REJECT-DROP" && u != "PASS"
-        }
+        let uniqueNames = Array(Set(nodeNames)).filter { !ProxyLogic.isSpecialNode($0) }
         return await withTaskGroup(of: (String, Int?).self) { group in
             for name in uniqueNames {
-                group.addTask { [weak self] in
-                    let delay = await self?.testDelay(
+                group.addTask { [self] in
+                    let delay = await self.testDelay(
                         nodeName: name,
                         baseURL: baseURL,
                         secret: secret,
@@ -235,136 +230,5 @@ final class OpenClashClient {
         }
         let body = try JSONSerialization.data(withJSONObject: ["name": nodeName])
         _ = try await perform(makeRequest(url: url, method: "PUT", secret: secret, body: body))
-    }
-
-    // MARK: - 嵌套策略组穿透解析
-
-    static func resolveLeaf(for groupName: String, proxies: [String: ProxyNodeInfo]) -> (selectedChild: String, leaf: String, testableTarget: String, isNested: Bool) {
-        guard let root = proxies[groupName], let firstChild = root.now else {
-            return ("--", "--", groupName, false)
-        }
-        var current = firstChild
-        var lastKnownInProxies = proxies[firstChild] != nil ? firstChild : groupName
-        var visited: Set<String> = [groupName, current]
-        var depth = 0
-        while depth < 8, let node = proxies[current], let next = node.now, !next.isEmpty {
-            if visited.contains(next) { break }
-            visited.insert(next)
-            current = next
-            if proxies[current] != nil {
-                lastKnownInProxies = current
-            }
-            depth += 1
-        }
-        return (firstChild, current, lastKnownInProxies, depth > 0)
-    }
-
-    static func sortCandidates(
-        _ candidates: [String],
-        proxies: [String: ProxyNodeInfo],
-        priorityKeywords: [String] = [],
-        regionOrder: [String] = ["SG", "HK", "US", "JP", "TW"],
-        customOrder: [String] = []
-    ) -> [String] {
-        // 先按默认智能规则排序
-        let normalizedKeywords = priorityKeywords
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() }
-            .filter { !$0.isEmpty }
-
-        func matchesPriority(_ name: String) -> Bool {
-            guard !normalizedKeywords.isEmpty else { return false }
-            let upper = name.uppercased()
-            return normalizedKeywords.contains { upper.contains($0) }
-        }
-
-        func tier(for name: String) -> Int {
-            let upper = name.uppercased()
-            if upper == "DIRECT" || upper == "REJECT" || upper == "REJECT-DROP" || upper == "PASS" {
-                return 3
-            }
-            let isPriority = matchesPriority(name)
-            if let info = proxies[name] {
-                if info.isGroup {
-                    if isPriority {
-                        return 0
-                    }
-                    let lower = name.lowercased()
-                    if info.isAutoTestGroup || lower.contains("auto") || lower.contains("smart") || lower.contains("fast") || name.contains("自动") {
-                        return 1
-                    }
-                    return 2
-                }
-            }
-            return isPriority ? 4 : 5
-        }
-
-        let regionAliases: [String: [String]] = [
-            "SG": ["SG", "新加坡", "狮城"],
-            "HK": ["HK", "香港"],
-            "US": ["US", "美国"],
-            "JP": ["JP", "日本"],
-            "TW": ["TW", "台湾"],
-            "KR": ["KR", "韩国"],
-            "UK": ["UK", "英国"]
-        ]
-
-        func regionRank(for name: String) -> Int {
-            let upper = name.uppercased()
-            for (index, code) in regionOrder.enumerated() {
-                let key = code.uppercased()
-                let aliases = regionAliases[key] ?? [key]
-                if aliases.contains(where: { upper.contains($0.uppercased()) || name.contains($0) }) {
-                    return index
-                }
-            }
-            return regionOrder.count
-        }
-
-        let defaultSorted = candidates.enumerated()
-            .sorted { lhs, rhs in
-                let lt = tier(for: lhs.element)
-                let rt = tier(for: rhs.element)
-                if lt != rt { return lt < rt }
-                if lt <= 1 {
-                    let lr = regionRank(for: lhs.element)
-                    let rr = regionRank(for: rhs.element)
-                    if lr != rr { return lr < rr }
-                }
-                return lhs.offset < rhs.offset
-            }
-            .map(\.element)
-
-        guard !customOrder.isEmpty else { return defaultSorted }
-
-        // 用户手动拖拽过的节点严格按 customOrder 排在前面，新增节点跟在后面
-        let availableSet = Set(candidates)
-        var result: [String] = []
-        var seen = Set<String>()
-        for name in customOrder where availableSet.contains(name) && !seen.contains(name) {
-            result.append(name)
-            seen.insert(name)
-        }
-        for name in defaultSorted where !seen.contains(name) {
-            result.append(name)
-            seen.insert(name)
-        }
-        return result
-    }
-
-    static func evaluateHealth(for leafName: String, delayMs: Int?) -> HealthStatus {
-        let upper = leafName.uppercased()
-        if upper == "DIRECT" || upper == "REJECT" || upper == "REJECT-DROP" || upper == "PASS" {
-            return .direct
-        }
-        guard let ms = delayMs, ms > 0 else {
-            return .error
-        }
-        if ms < 300 {
-            return .healthy
-        } else if ms <= 800 {
-            return .slow
-        } else {
-            return .error
-        }
     }
 }

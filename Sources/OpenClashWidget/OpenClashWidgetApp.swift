@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import SharedKit
 import SwiftUI
 
 @main
@@ -9,9 +10,9 @@ final class OpenClashWidgetAppDelegate: NSObject, NSApplicationDelegate, NSPopov
     private let updateManager = UpdateManager()
     private var statusItem: NSStatusItem!
     private var popover: NSPopover!
-    private var widgetController: DesktopWidgetWindowController?
     private var settingsWindow: NSWindow?
     private var cancellables: Set<AnyCancellable> = []
+    private var lastURLRefreshAt: Date = .distantPast
 
     static func main() {
         let app = NSApplication.shared
@@ -22,10 +23,6 @@ final class OpenClashWidgetAppDelegate: NSObject, NSApplicationDelegate, NSPopov
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        setupDesktopWidgetObservers()
-        if appState.config.showDesktopWidget {
-            ensureDesktopWidget().show()
-        }
         setupMenuBar()
         observeState()
         appState.start()
@@ -46,19 +43,29 @@ final class OpenClashWidgetAppDelegate: NSObject, NSApplicationDelegate, NSPopov
         guard url.scheme == "openclashwidget" else { return }
         let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
         let action = url.host ?? ""
+        let token = comps?.queryItems?.first(where: { $0.name == "token" })?.value ?? ""
 
         switch action {
         case "select":
-            if let group = comps?.queryItems?.first(where: { $0.name == "group" })?.value,
-               let node = comps?.queryItems?.first(where: { $0.name == "node" })?.value {
-                appState.selectNode(node, in: group)
+            // 仅接受携带本进程快照令牌且命中当前展示白名单的节点切换请求，防止外部 URL 劫持分流
+            guard !token.isEmpty, token == appState.widgetActionToken,
+                  let group = comps?.queryItems?.first(where: { $0.name == "group" })?.value,
+                  let node = comps?.queryItems?.first(where: { $0.name == "node" })?.value,
+                  let matchedGroup = appState.displayedGroups.first(where: { $0.groupName == group }),
+                  matchedGroup.candidates.contains(node) else {
+                return
             }
+            appState.selectNode(node, in: group)
         case "refresh":
+            guard !token.isEmpty, token == appState.widgetActionToken else { return }
+            guard Date().timeIntervalSince(lastURLRefreshAt) >= 2.0 else { return }
+            lastURLRefreshAt = Date()
             Task { await appState.refreshAll(reason: "小组件刷新", fullNetworkDiag: true) }
         case "settings":
             openSettingsWindow()
         case "group":
-            if let group = comps?.queryItems?.first(where: { $0.name == "name" })?.value {
+            if let group = comps?.queryItems?.first(where: { $0.name == "name" })?.value,
+               appState.displayedGroups.contains(where: { $0.groupName == group }) {
                 appState.toggleExpand(groupName: group)
             }
             openMenuBarPopover()
@@ -77,44 +84,6 @@ final class OpenClashWidgetAppDelegate: NSObject, NSApplicationDelegate, NSPopov
         }
         popover.contentViewController?.view.window?.makeKey()
         NSApp.activate(ignoringOtherApps: true)
-    }
-
-    // MARK: - Optional Legacy Desktop Widget (Lazy)
-
-    private func ensureDesktopWidget() -> DesktopWidgetWindowController {
-        if let existing = widgetController {
-            return existing
-        }
-        let ctrl = DesktopWidgetWindowController(appState: appState) { [weak self] in
-            self?.openSettingsWindow()
-        }
-        self.widgetController = ctrl
-        return ctrl
-    }
-
-    private func setupDesktopWidgetObservers() {
-        NotificationCenter.default.addObserver(forName: .widgetLockChanged, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.widgetController?.updateMovable(locked: self.appState.config.lockWidgetPosition)
-            }
-        }
-        NotificationCenter.default.addObserver(forName: .widgetVisibilityChanged, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                if self.appState.config.showDesktopWidget {
-                    self.ensureDesktopWidget().show()
-                } else {
-                    self.widgetController?.hide()
-                    self.widgetController = nil
-                }
-            }
-        }
-        NotificationCenter.default.addObserver(forName: .widgetResetPosition, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.widgetController?.resetPosition()
-            }
-        }
     }
 
     // MARK: - Menu Bar (Lazy Popover Content)
@@ -137,16 +106,11 @@ final class OpenClashWidgetAppDelegate: NSObject, NSApplicationDelegate, NSPopov
     }
 
     private func initialPopoverHeight() -> CGFloat {
-        let base: CGFloat = 158
-        if appState.overallStatus == .standby || appState.displayedGroups.isEmpty {
-            return 308
-        }
-        var h = base + CGFloat(appState.displayedGroups.count) * 58
-        if let exp = appState.expandedGroupName,
-           let g = appState.displayedGroups.first(where: { $0.groupName == exp }) {
-            h += 30 + (g.candidates.count > 15 ? 36 : 0) + CGFloat(min(g.candidates.count, 10)) * 30 + 12
-        }
-        return min(620, max(250, h))
+        WidgetContentView.estimatedPopoverHeight(
+            appState: appState,
+            showNetworkDetails: false,
+            expandedPurityGroup: nil
+        )
     }
 
     private func updatePopoverHeight(_ height: CGFloat) {
@@ -164,7 +128,6 @@ final class OpenClashWidgetAppDelegate: NSObject, NSApplicationDelegate, NSPopov
         let hosting = NSHostingController(
             rootView: WidgetContentView(
                 appState: appState,
-                isPopover: true,
                 openSettings: { [weak self] in
                     self?.popover.performClose(nil)
                     self?.openSettingsWindow()
