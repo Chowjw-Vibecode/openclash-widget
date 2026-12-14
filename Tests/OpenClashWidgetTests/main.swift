@@ -612,6 +612,18 @@ struct OpenClashWidgetTestRunner {
         }
         expectUnavailable("missing path must fail closed")
         expect(probePOSIXFilePresence(root.path) == .confirmedMissing, "verification must not create a parent directory")
+        // 首启未保存默认档案显式传 allowMissingAsDefault: true 时，匹配默认签名放行，旧已授权签名仍拦截且不创建任何文件
+        if case .matched = store.verifyDiskBinding(expected: expected, allowMissingAsDefault: true, signature: { $0.signature }) {
+            expect(true, "first-launch unsaved default profile matches when allowMissingAsDefault is enabled")
+        } else {
+            expect(false, "first-launch unsaved default profile should match with allowMissingAsDefault")
+        }
+        if case .changed = store.verifyDiskBinding(expected: Binding(endpoint: "https://old.invalid").signature, allowMissingAsDefault: true, signature: { $0.signature }) {
+            expect(true, "deleted disk config must still reject stale saved endpoint even with allowMissingAsDefault")
+        } else {
+            expect(false, "deleted disk config must never accept stale saved endpoint")
+        }
+        expect(probePOSIXFilePresence(root.path) == .confirmedMissing, "allowMissingAsDefault must not create any directory or file")
         do {
             try fm.createDirectory(at: root, withIntermediateDirectories: false)
             let original = try JSONEncoder().encode(Binding())

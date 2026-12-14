@@ -32,7 +32,7 @@ final class UpdateManager: ObservableObject {
     ]
 
     var currentVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.2.7"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.2.8"
     }
 
     private func isTrustedGitHubURL(_ url: URL) -> Bool {

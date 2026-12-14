@@ -1183,11 +1183,25 @@ public final class ProtectedJSONFileStore<T: Codable> {
         self.makeCorruptedFallback = makeCorruptedFallback ?? makeDefault
     }
 
-    /// 只打开既有锁和配置。缺失、保护态、锁冲突或解码失败均无法证明授权。
-    public func verifyDiskBinding(expected: String, signature: (T) -> String?) -> DiskBindingCheck<T> {
-        withStoreLock(timeout: 0.05, readOnly: true) {
-            guard !autoSaveBlocked,
-                  case .success(let data) = readSingleLinkRegularFile(at: fileURL),
+    /// 只打开既有锁和配置（不创建任何文件、不备份、不改保护态）。
+    /// 默认在缺失、保护态、锁冲突或解码失败时均 fail-closed 返回 `.unavailable`；仅当调用方显式传 `allowMissingAsDefault: true`（如新用户首启未保存位置的测试连接）且内核确认配置文件 ENOENT 时，才按默认未授权配置比对签名。
+    public func verifyDiskBinding(
+        expected: String,
+        allowMissingAsDefault: Bool = false,
+        signature: (T) -> String?
+    ) -> DiskBindingCheck<T> {
+        guard !autoSaveBlocked else { return .unavailable }
+        if allowMissingAsDefault, case .confirmedMissing = probePOSIXFilePresence(fileURL.path) {
+            let def = makeDefault()
+            return signature(def) == expected ? .matched : .changed(def)
+        }
+        return withStoreLock(timeout: 0.05, readOnly: true) {
+            guard !autoSaveBlocked else { return .unavailable }
+            if allowMissingAsDefault, case .confirmedMissing = probePOSIXFilePresence(fileURL.path) {
+                let def = makeDefault()
+                return signature(def) == expected ? .matched : .changed(def)
+            }
+            guard case .success(let data) = readSingleLinkRegularFile(at: fileURL),
                   let disk = try? JSONDecoder().decode(T.self, from: data) else { return .unavailable }
             return signature(disk) == expected ? .matched : .changed(disk)
         } ?? .unavailable

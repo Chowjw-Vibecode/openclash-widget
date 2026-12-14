@@ -6,7 +6,7 @@ APP_NAME="OpenClashWidget"
 EXT_NAME="OpenClashWidgetExtension"
 BUNDLE_ID="io.github.openclashwidget"
 EXT_BUNDLE_ID="io.github.openclashwidget.widget"
-VERSION="1.2.7"
+VERSION="1.2.8"
 BUILD_VERSION="7"
 
 BUILD_DIR="$(mktemp -d /tmp/OpenClashWidgetBuild.XXXXXX)"

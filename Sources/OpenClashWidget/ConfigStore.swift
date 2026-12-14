@@ -54,8 +54,12 @@ final class ConfigStore {
         store.tryRecoverIfProtected()
     }
 
-    func verifyDiskBinding(expected: String, signature: (AppConfig) -> String?) -> DiskBindingCheck<AppConfig> {
-        store.verifyDiskBinding(expected: expected, signature: signature)
+    func verifyDiskBinding(
+        expected: String,
+        allowMissingAsDefault: Bool = false,
+        signature: (AppConfig) -> String?
+    ) -> DiskBindingCheck<AppConfig> {
+        store.verifyDiskBinding(expected: expected, allowMissingAsDefault: allowMissingAsDefault, signature: signature)
     }
 
     func load() -> AppConfig {

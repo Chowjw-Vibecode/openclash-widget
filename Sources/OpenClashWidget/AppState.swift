@@ -566,13 +566,17 @@ final class AppState: ObservableObject {
 
     /// 测试按表单加载时的档案复核，后台请求还必须属于磁盘当前活动位置。
     func verifyControllerBinding(location: String, signature: String, requireActive: Bool, preparingLocations: Bool = false) -> Bool {
-        let result = ConfigStore.shared.verifyDiskBinding(expected: signature) { disk in
+        let allowUnsavedDefault = config.profiles[location] == nil && (preparingLocations || !requireActive)
+        let result = ConfigStore.shared.verifyDiskBinding(
+            expected: signature,
+            allowMissingAsDefault: allowUnsavedDefault
+        ) { disk in
             let active = disk.followSystemLocation ? diagnostics.currentLocation
                 : (disk.manualLocationName ?? diagnostics.currentLocation)
             guard !requireActive || active == location else { return nil }
             guard let stored = disk.profiles[location] else {
-                // 仅允许刷新阶段补建新位置。认证必须核对实际存在的磁盘档案。
-                return preparingLocations && config.profiles[location] == nil
+                // 允许首启/未保存新位置（内存与磁盘均无已存档案）按默认未授权档案比对；若内存曾有档案而磁盘已删则判定变更
+                return allowUnsavedDefault
                     ? Self.profileBindingSignature(for: LocationProfile(locationName: location)) : nil
             }
             guard stored.locationName == location else { return nil }
@@ -582,7 +586,7 @@ final class AppState: ObservableObject {
         case .matched:
             return Self.profileBindingSignature(for: profile(for: location)) == signature
         case .changed(let latest):
-            applyCommittedOrRecoveredConfig(latest, scheduleRefreshIfControllerChanged: !requireActive)
+            applyCommittedOrRecoveredConfig(latest, scheduleRefreshIfControllerChanged: true)
         case .unavailable:
             verifiedControllerByLocation.removeAll()
             pendingAuthControllerByLocation.removeAll()
