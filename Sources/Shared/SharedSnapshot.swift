@@ -11,6 +11,7 @@ public struct IPPurityInfo: Codable, Equatable, Sendable {
     public let riskFlags: [String]   // 例如 ["代理/VPN", "机房托管", "高滥用风险", "Tor出口"]
     public let levelRaw: String      // "clean" | "hosting" | "risk"
     public let checkedAt: Date
+    public let riskVerified: Bool    // false 表示仅基于 ASN/ISP 归属判定，未获取到代理/滥用风险库响应
 
     public init(
         ip: String,
@@ -21,7 +22,8 @@ public struct IPPurityInfo: Codable, Equatable, Sendable {
         ispType: String = "",
         riskFlags: [String] = [],
         levelRaw: String,
-        checkedAt: Date
+        checkedAt: Date,
+        riskVerified: Bool = true
     ) {
         self.ip = ip
         self.countryCode = countryCode
@@ -32,6 +34,7 @@ public struct IPPurityInfo: Codable, Equatable, Sendable {
         self.riskFlags = riskFlags
         self.levelRaw = levelRaw
         self.checkedAt = checkedAt
+        self.riskVerified = riskVerified
     }
 
     public init(from decoder: Decoder) throws {
@@ -44,10 +47,16 @@ public struct IPPurityInfo: Codable, Equatable, Sendable {
         ispType = try c.decodeIfPresent(String.self, forKey: .ispType) ?? ""
         riskFlags = try c.decodeIfPresent([String].self, forKey: .riskFlags) ?? []
         levelRaw = try c.decodeIfPresent(String.self, forKey: .levelRaw) ?? "clean"
-        checkedAt = try c.decodeIfPresent(Date.self, forKey: .checkedAt) ?? Date()
+        // 缺失 checkedAt 时按过期（distantPast）处理，绝不赋予当前时间延长有效期
+        checkedAt = try c.decodeIfPresent(Date.self, forKey: .checkedAt) ?? .distantPast
+        // 历史或残缺快照缺失 riskVerified 字段时按未核验处理，绝不默认宣称“已核验纯净”
+        riskVerified = try c.decodeIfPresent(Bool.self, forKey: .riskVerified) ?? false
     }
 
     public var levelLabel: String {
+        if !riskVerified && levelRaw == "clean" {
+            return "未核验"
+        }
         switch levelRaw {
         case "clean":
             if ispType.contains("移动") { return "移动" }
@@ -58,6 +67,12 @@ public struct IPPurityInfo: Codable, Equatable, Sendable {
         case "risk", "proxy": return "风险"
         default: return "未知"
         }
+    }
+
+    /// 15 分钟内未成功刷新或发生系统时间回拨（age < 0）均视为核验结果过期，避免长期展示陈旧“无风险”结论
+    public func isExpired(referenceDate: Date = Date(), ttl: TimeInterval = 900) -> Bool {
+        let age = referenceDate.timeIntervalSince(checkedAt)
+        return age < 0 || age >= ttl
     }
 
     public var shortISPName: String {
@@ -152,7 +167,8 @@ public struct WidgetRuleItem: Codable, Identifiable, Equatable, Sendable {
               quickCandidates == other.quickCandidates,
               ipPurity?.ip == other.ipPurity?.ip,
               ipPurity?.levelRaw == other.ipPurity?.levelRaw,
-              ipPurity?.riskFlags == other.ipPurity?.riskFlags else {
+              ipPurity?.riskFlags == other.ipPurity?.riskFlags,
+              ipPurity?.riskVerified == other.ipPurity?.riskVerified else {
             return false
         }
         switch (delayMs, other.delayMs) {
@@ -216,20 +232,39 @@ public struct WidgetSnapshot: Codable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+        // 缺失 updatedAt 字段时按已过期（distantPast）处理，绝不赋予当前时间导致每次重读反复刷新有效期
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? .distantPast
         activeLocation = try c.decodeIfPresent(String.self, forKey: .activeLocation) ?? ""
         systemLocation = try c.decodeIfPresent(String.self, forKey: .systemLocation) ?? ""
         followSystemLocation = try c.decodeIfPresent(Bool.self, forKey: .followSystemLocation) ?? true
-        resolvedAPIURL = try c.decodeIfPresent(String.self, forKey: .resolvedAPIURL)
+        if let rawURL = try c.decodeIfPresent(String.self, forKey: .resolvedAPIURL) {
+            let cleanURL = ProxyLogic.normalizeControllerURL(rawURL)
+            resolvedAPIURL = cleanURL.isEmpty ? nil : cleanURL
+        } else {
+            resolvedAPIURL = nil
+        }
         kernelVersion = try c.decodeIfPresent(String.self, forKey: .kernelVersion)
         overallStatusRaw = try c.decodeIfPresent(String.self, forKey: .overallStatusRaw) ?? "standby"
-        lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
+        let rawError = try c.decodeIfPresent(String.self, forKey: .lastError)
+        lastError = ProxyLogic.sanitizeSnapshotErrorMessage(rawError)
         networkSummary = try c.decodeIfPresent(String.self, forKey: .networkSummary) ?? ""
         diagSeverityRaw = try c.decodeIfPresent(String.self, forKey: .diagSeverityRaw) ?? "ok"
         hasDNSMissing = try c.decodeIfPresent(Bool.self, forKey: .hasDNSMissing) ?? false
         issues = try c.decodeIfPresent([String].self, forKey: .issues) ?? []
         groups = try c.decodeIfPresent([WidgetRuleItem].self, forKey: .groups) ?? []
         actionToken = try c.decodeIfPresent(String.self, forKey: .actionToken) ?? ""
+    }
+
+    /// 判定快照在给定参考时间是否已过期或时间异常：
+    /// - 超过 staleThreshold（默认 180 秒）未更新（含缺失 updatedAt 回退为 distantPast）视为过期；
+    /// - 快照时间戳超前当前时间超过 maxFutureSkew（默认 60 秒，如系统时钟回拨或伪造未来时间）同样按过期处理，防止长期维持“在线”。
+    public func isStale(
+        at referenceDate: Date = Date(),
+        staleThreshold: TimeInterval = 180,
+        maxFutureSkew: TimeInterval = 60
+    ) -> Bool {
+        let age = referenceDate.timeIntervalSince(updatedAt)
+        return age > staleThreshold || age < -maxFutureSkew
     }
 
     public func isSubstantiallyEqual(to other: WidgetSnapshot) -> Bool {
@@ -250,6 +285,24 @@ public struct WidgetSnapshot: Codable, Equatable, Sendable {
         }
         return zip(groups, other.groups).allSatisfy { $0.isSubstantiallyEqual(to: $1) }
     }
+
+    /// 真实运行中快照缺失或损坏时使用的中性空状态（绝不展示示例健康状态或示例网关）
+    public static let emptyNeutral = WidgetSnapshot(
+        updatedAt: Date(),
+        activeLocation: "未连接",
+        systemLocation: "未连接",
+        followSystemLocation: true,
+        resolvedAPIURL: nil,
+        kernelVersion: nil,
+        overallStatusRaw: "standby",
+        lastError: nil,
+        networkSummary: "等待宿主应用同步...",
+        diagSeverityRaw: "ok",
+        hasDNSMissing: false,
+        issues: [],
+        groups: [],
+        actionToken: ""
+    )
 
     public static let placeholder = WidgetSnapshot(
         updatedAt: Date(),
@@ -325,6 +378,9 @@ public enum SharedSnapshotStore {
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601
             let data = try encoder.encode(snapshot)
+            guard data.count <= maxManagedJSONFileBytes else {
+                return false
+            }
             try data.write(to: url, options: .atomic)
             return true
         } catch {
@@ -334,16 +390,26 @@ public enum SharedSnapshotStore {
 
     public static func loadResult() -> SnapshotLoadResult {
         let url = snapshotURL
-        do {
-            let data = try Data(contentsOf: url)
-            let decoder = JSONDecoder()
-            decoder.dateDecodingStrategy = .iso8601
-            let snap = try decoder.decode(WidgetSnapshot.self, from: data)
-            return .loaded(snap)
-        } catch let nsError as NSError where nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileReadNoSuchFileError {
+        switch readSingleLinkRegularFile(at: url) {
+        case .failure(.missing):
             return .missing
-        } catch {
-            return .failed(error.localizedDescription)
+        case .failure(.notSingleLinkRegularFile):
+            return .failed("快照路径不是普通单链接文件")
+        case .failure(.insecurePermissions(let err)):
+            return .failed("快照文件权限异常 (errno=\(err))")
+        case .failure(.openFailed(let err)), .failure(.readFailed(let err)):
+            return .failed("读取快照失败 (errno=\(err))")
+        case .failure(.tooLarge):
+            return .failed("快照文件体积超限")
+        case .success(let data):
+            do {
+                let decoder = JSONDecoder()
+                decoder.dateDecodingStrategy = .iso8601
+                let snap = try decoder.decode(WidgetSnapshot.self, from: data)
+                return .loaded(snap)
+            } catch {
+                return .failed(error.localizedDescription)
+            }
         }
     }
 

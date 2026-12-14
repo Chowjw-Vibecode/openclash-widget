@@ -5,39 +5,49 @@ import SharedKit
 
 actor IPPurityChecker {
     private let logger = Logger(subsystem: "io.github.openclashwidget", category: "IPPurity")
-    private let session: URLSession
+    private static let maxTraceResponseBytes = 32 * 1024
+    private static let maxProviderResponseBytes = 256 * 1024
     private var ipCache: [String: IPPurityInfo] = [:]
     private var providerCooldownUntil: [String: Date] = [:]
-    private let ipCacheTTL: TimeInterval = 1800
+    private let ipCacheTTL: TimeInterval = 900
     private let providerCooldownSeconds: TimeInterval = 300
 
-    init() {
+    private func makeSessionConfiguration() -> URLSessionConfiguration {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 6.0
         config.timeoutIntervalForResource = 10.0
         config.waitsForConnectivity = false
         // 必须走系统/软路由代理，才能测出经过 OpenClash 分流后的真实落地出口 IP
-        self.session = URLSession(configuration: config)
+        return config
     }
+
+    init() {}
 
     /// 探测当前默认出口（全链路 HTTPS；自动过滤 CN 直连回包，防止错挂到海外节点）
     func probeDefault(forceRefreshCache: Bool = false) async -> IPPurityInfo? {
+        guard !Task.isCancelled else { return nil }
         for traceURL in ["https://www.cloudflare.com/cdn-cgi/trace", "https://dash.cloudflare.com/cdn-cgi/trace"] {
+            guard !Task.isCancelled else { return nil }
             if let trace = await fetchTrace(urlString: traceURL) {
                 if trace.loc.uppercased() == "CN" {
                     logger.notice("probeDefault skipped CN trace from \(traceURL, privacy: .public)")
                     continue
                 }
+                guard !Task.isCancelled else { return nil }
                 if let info = await lookupIP(trace.ip, fallbackCountry: trace.loc, forceRefreshCache: forceRefreshCache) {
                     return info
                 }
             }
         }
+        guard !Task.isCancelled else { return nil }
         // 兜底：若 Cloudflare trace 不可达，直接请求 HTTPS 元数据源
         if let directWho = await queryIPWhoIs(ip: nil), directWho.countryCode.uppercased() != "CN" {
+            guard !Task.isCancelled else { return nil }
             return await enrichWithIPAPIIs(base: directWho)
         }
+        guard !Task.isCancelled else { return nil }
         if let directInfo = await queryIPInfo(ip: nil), directInfo.countryCode.uppercased() != "CN" {
+            guard !Task.isCancelled else { return nil }
             return await enrichWithIPAPIIs(base: directInfo)
         }
         logger.warning("probeDefault returned nil across all HTTPS providers")
@@ -46,11 +56,14 @@ actor IPPurityChecker {
 
     /// 通过命中特定分流规则的 Cloudflare /cdn-cgi/trace 站点拿到该规则的真实出口 IP，再查该 IP 纯净度与风险标记
     func probeForGroup(_ groupName: String, forceRefreshCache: Bool = false) async -> IPPurityInfo? {
+        guard !Task.isCancelled else { return nil }
         let urls = Self.traceURLs(for: groupName)
         guard !urls.isEmpty else { return nil }
         for urlStr in urls {
+            guard !Task.isCancelled else { return nil }
             if let trace = await fetchTrace(urlString: urlStr) {
                 if trace.loc.uppercased() == "CN" { continue }
+                guard !Task.isCancelled else { return nil }
                 if let info = await lookupIP(trace.ip, fallbackCountry: trace.loc, forceRefreshCache: forceRefreshCache) {
                     return info
                 }
@@ -60,31 +73,11 @@ actor IPPurityChecker {
     }
 
     nonisolated static func traceURLs(for groupName: String) -> [String] {
-        let lower = groupName.lowercased()
-        if lower.contains("ai") || lower.contains("openai") || lower.contains("claude") || lower.contains("chatgpt") || lower.contains("gpt") || lower.contains("gemini") {
-            return [
-                "https://claude.ai/cdn-cgi/trace",
-                "https://chatgpt.com/cdn-cgi/trace"
-            ]
-        }
-        if lower.contains("discord") {
-            return ["https://discord.com/cdn-cgi/trace"]
-        }
-        if lower.contains("cloudflare") || lower.contains("cdn") {
-            return ["https://www.cloudflare.com/cdn-cgi/trace"]
-        }
-        return []
+        PurityGroupClassifier.traceURLs(for: groupName)
     }
 
     nonisolated static func isDefaultLikeGroup(_ groupName: String) -> Bool {
-        let upper = groupName.uppercased()
-        return groupName.contains("默认")
-            || groupName.contains("节点选择")
-            || groupName.contains("代理")
-            || groupName.contains("漏网之鱼")
-            || upper == "PROXY"
-            || upper == "GLOBAL"
-            || upper == "FINAL"
+        PurityGroupClassifier.isDefaultLikeGroup(groupName)
     }
 
     nonisolated static func isValidIPLiteral(_ ip: String) -> Bool {
@@ -97,7 +90,13 @@ actor IPPurityChecker {
 
     private func isInCooldown(_ provider: String) -> Bool {
         guard let until = providerCooldownUntil[provider] else { return false }
-        return Date() < until
+        let remaining = until.timeIntervalSince(Date())
+        if remaining > providerCooldownSeconds {
+            // 系统时间回拨导致冷却截止时间超过上限，立即清除冷却防止长期拒绝探测
+            providerCooldownUntil.removeValue(forKey: provider)
+            return false
+        }
+        return remaining > 0
     }
 
     private func markCooldown(_ provider: String) {
@@ -105,31 +104,25 @@ actor IPPurityChecker {
     }
 
     private func lookupIP(_ ip: String, fallbackCountry: String, forceRefreshCache: Bool) async -> IPPurityInfo? {
-        guard Self.isValidIPLiteral(ip) else { return nil }
+        guard !Task.isCancelled, Self.isValidIPLiteral(ip) else { return nil }
         if !forceRefreshCache,
-           let cached = ipCache[ip],
-           Date().timeIntervalSince(cached.checkedAt) < ipCacheTTL {
-            return IPPurityInfo(
-                ip: cached.ip,
-                countryCode: cached.countryCode,
-                city: cached.city,
-                isp: cached.isp,
-                asn: cached.asn,
-                ispType: cached.ispType,
-                riskFlags: cached.riskFlags,
-                levelRaw: cached.levelRaw,
-                checkedAt: Date()
-            )
+           let cached = ipCache[ip] {
+            let age = Date().timeIntervalSince(cached.checkedAt)
+            if age >= 0 && age < ipCacheTTL {
+                // 缓存命中时严格保留原始核验时间 checkedAt，并在系统时间回拨（age < 0）时强制视为过期重查
+                return cached
+            }
         }
 
         var base: IPPurityInfo? = nil
         if let who = await queryIPWhoIs(ip: ip), who.countryCode.uppercased() != "CN" {
             base = who
-        } else if let info = await queryIPInfo(ip: ip), info.countryCode.uppercased() != "CN" {
+        } else if !Task.isCancelled, let info = await queryIPInfo(ip: ip), info.countryCode.uppercased() != "CN" {
             base = info
         }
-        guard let resolved = base else { return nil }
+        guard !Task.isCancelled, let resolved = base else { return nil }
         let enriched = await enrichWithIPAPIIs(base: resolved)
+        guard !Task.isCancelled else { return nil }
         if ipCache.count >= 64 {
             ipCache.removeAll(keepingCapacity: true)
         }
@@ -142,8 +135,9 @@ actor IPPurityChecker {
         var req = URLRequest(url: url, timeoutInterval: 6.0)
         req.setValue("curl/8.0", forHTTPHeaderField: "User-Agent")
         do {
-            let (data, resp) = try await session.data(for: req)
-            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+            let delegate = BoundedDataTaskDelegate(maxBytes: Self.maxTraceResponseBytes, allowRedirects: false)
+            let (data, resp) = try await delegate.run(request: req, configuration: makeSessionConfiguration())
+            guard PurityProbePolicy.accepts(resp, for: url), let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
                   let text = String(data: data, encoding: .utf8) else {
                 let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
                 logger.warning("fetchTrace non-2xx (\(code)) for \(urlString, privacy: .public)")
@@ -183,8 +177,9 @@ actor IPPurityChecker {
         }
         guard let url = comps.url else { return nil }
         do {
-            let (data, resp) = try await session.data(from: url)
-            guard let http = resp as? HTTPURLResponse else { return nil }
+            let delegate = BoundedDataTaskDelegate(maxBytes: Self.maxProviderResponseBytes, allowRedirects: false)
+            let (data, resp) = try await delegate.run(request: URLRequest(url: url, timeoutInterval: 6.0), configuration: makeSessionConfiguration())
+            guard PurityProbePolicy.accepts(resp, for: url), let http = resp as? HTTPURLResponse else { return nil }
             if http.statusCode == 429 || http.statusCode >= 500 {
                 markCooldown("ipwho.is")
                 return nil
@@ -194,7 +189,12 @@ actor IPPurityChecker {
                   (json["success"] as? Bool) == true else {
                 return nil
             }
-            let resolvedIP = (json["ip"] as? String) ?? ip ?? ""
+            let resolvedIP = ((json["ip"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard Self.isValidIPLiteral(resolvedIP) else { return nil }
+            if let requestedIP = ip, !requestedIP.isEmpty,
+               !ProxyLogic.areEquivalentIPAddresses(resolvedIP, requestedIP) {
+                return nil
+            }
             let country = (json["country_code"] as? String) ?? ""
             let city = (json["city"] as? String) ?? ""
             let conn = json["connection"] as? [String: Any]
@@ -216,7 +216,8 @@ actor IPPurityChecker {
                 isTor: false,
                 isAbuser: false,
                 isHosting: false,
-                explicitASNType: nil
+                explicitASNType: nil,
+                riskVerified: false
             )
         } catch {
             return nil
@@ -237,8 +238,9 @@ actor IPPurityChecker {
         }
         guard let url = comps.url else { return nil }
         do {
-            let (data, resp) = try await session.data(from: url)
-            guard let http = resp as? HTTPURLResponse else { return nil }
+            let delegate = BoundedDataTaskDelegate(maxBytes: Self.maxProviderResponseBytes, allowRedirects: false)
+            let (data, resp) = try await delegate.run(request: URLRequest(url: url, timeoutInterval: 6.0), configuration: makeSessionConfiguration())
+            guard PurityProbePolicy.accepts(resp, for: url), let http = resp as? HTTPURLResponse else { return nil }
             if http.statusCode == 429 || http.statusCode >= 500 {
                 markCooldown("ipinfo.io")
                 return nil
@@ -247,7 +249,12 @@ actor IPPurityChecker {
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                 return nil
             }
-            let resolvedIP = (json["ip"] as? String) ?? ip ?? ""
+            let resolvedIP = ((json["ip"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard Self.isValidIPLiteral(resolvedIP) else { return nil }
+            if let requestedIP = ip, !requestedIP.isEmpty,
+               !ProxyLogic.areEquivalentIPAddresses(resolvedIP, requestedIP) {
+                return nil
+            }
             let country = (json["country"] as? String) ?? ""
             let city = (json["city"] as? String) ?? ""
             let orgRaw = (json["org"] as? String) ?? ""
@@ -270,7 +277,8 @@ actor IPPurityChecker {
                 isTor: false,
                 isAbuser: false,
                 isHosting: false,
-                explicitASNType: nil
+                explicitASNType: nil,
+                riskVerified: false
             )
         } catch {
             return nil
@@ -293,22 +301,24 @@ actor IPPurityChecker {
         var req = URLRequest(url: url, timeoutInterval: 3.5)
         req.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
         do {
-            let (data, resp) = try await session.data(for: req)
-            guard let http = resp as? HTTPURLResponse else { return base }
+            let delegate = BoundedDataTaskDelegate(maxBytes: Self.maxProviderResponseBytes, allowRedirects: false)
+            let (data, resp) = try await delegate.run(request: req, configuration: makeSessionConfiguration())
+            guard PurityProbePolicy.accepts(resp, for: url), let http = resp as? HTTPURLResponse else { return base }
             if http.statusCode == 429 || http.statusCode >= 500 {
                 markCooldown("api.ipapi.is")
                 return base
             }
             guard http.statusCode == 200,
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let respIP = (json["ip"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  ProxyLogic.areEquivalentIPAddresses(respIP, base.ip),
+                  let isDC = json["is_datacenter"] as? Bool,
+                  let isProxy = json["is_proxy"] as? Bool,
+                  let isVPN = json["is_vpn"] as? Bool,
+                  let isTor = json["is_tor"] as? Bool,
+                  let isAbuser = json["is_abuser"] as? Bool else {
                 return base
             }
-
-            let isDC = (json["is_datacenter"] as? Bool) ?? false
-            let isProxy = (json["is_proxy"] as? Bool) ?? false
-            let isVPN = (json["is_vpn"] as? Bool) ?? false
-            let isTor = (json["is_tor"] as? Bool) ?? false
-            let isAbuser = (json["is_abuser"] as? Bool) ?? false
             let isMobile = (json["is_mobile"] as? Bool) ?? false
 
             var explicitType: String? = nil
@@ -339,7 +349,8 @@ actor IPPurityChecker {
                 isTor: isTor,
                 isAbuser: isAbuser,
                 isHosting: baseHadHosting || isDC,
-                explicitASNType: explicitType
+                explicitASNType: explicitType,
+                riskVerified: true
             )
         } catch {
             return base

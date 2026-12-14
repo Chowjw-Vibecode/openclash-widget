@@ -4,35 +4,75 @@ import WidgetKit
 
 struct OpenClashEntry: TimelineEntry {
     let date: Date
+    let timelineBaseDate: Date
     let snapshot: WidgetSnapshot
     let isLoadedFromHost: Bool
     let loadErrorMessage: String?
+    let isStale: Bool
 }
 
 struct OpenClashProvider: TimelineProvider {
+    private static let staleThresholdSeconds: TimeInterval = 180
+
     func placeholder(in context: Context) -> OpenClashEntry {
-        OpenClashEntry(date: Date(), snapshot: .placeholder, isLoadedFromHost: false, loadErrorMessage: nil)
+        let now = Date()
+        return OpenClashEntry(date: now, timelineBaseDate: now, snapshot: .placeholder, isLoadedFromHost: false, loadErrorMessage: nil, isStale: false)
     }
 
-    private func makeEntry() -> OpenClashEntry {
+    private func makeCurrentEntry(now: Date = Date()) -> OpenClashEntry {
         switch SharedSnapshotStore.loadResult() {
         case .loaded(let snap):
-            return OpenClashEntry(date: snap.updatedAt, snapshot: snap, isLoadedFromHost: true, loadErrorMessage: nil)
+            let stale = snap.isStale(at: now, staleThreshold: Self.staleThresholdSeconds)
+            return OpenClashEntry(date: now, timelineBaseDate: now, snapshot: snap, isLoadedFromHost: true, loadErrorMessage: nil, isStale: stale)
         case .missing:
-            return OpenClashEntry(date: Date(), snapshot: .placeholder, isLoadedFromHost: false, loadErrorMessage: nil)
+            return OpenClashEntry(date: now, timelineBaseDate: now, snapshot: .emptyNeutral, isLoadedFromHost: false, loadErrorMessage: nil, isStale: false)
         case .failed(let msg):
-            return OpenClashEntry(date: Date(), snapshot: .placeholder, isLoadedFromHost: false, loadErrorMessage: msg)
+            return OpenClashEntry(date: now, timelineBaseDate: now, snapshot: .emptyNeutral, isLoadedFromHost: false, loadErrorMessage: msg, isStale: false)
         }
     }
 
     func getSnapshot(in context: Context, completion: @escaping (OpenClashEntry) -> Void) {
-        completion(makeEntry())
+        completion(makeCurrentEntry())
     }
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<OpenClashEntry>) -> Void) {
-        let entry = makeEntry()
-        let next = Calendar.current.date(byAdding: .minute, value: 5, to: Date()) ?? Date().addingTimeInterval(300)
-        completion(Timeline(entries: [entry], policy: .after(next)))
+        let now = Date()
+        let entry = makeCurrentEntry(now: now)
+        var entries: [OpenClashEntry] = [entry]
+        // 若当前快照有效，追加状态过期时间点与最早纯净度到期时间点条目，确保小组件及时切换过期态
+        if entry.isLoadedFromHost {
+            var refreshDates: [(Date, Bool)] = []
+            if !entry.isStale {
+                let expireAt = entry.snapshot.updatedAt.addingTimeInterval(Self.staleThresholdSeconds + 5)
+                if expireAt > now {
+                    refreshDates.append((expireAt, true))
+                }
+            }
+            for g in entry.snapshot.groups {
+                if let p = g.ipPurity, !p.isExpired(referenceDate: now) {
+                    let purityExpireAt = p.checkedAt.addingTimeInterval(900)
+                    if purityExpireAt > now {
+                        let willBeStale = entry.isStale || entry.snapshot.isStale(at: purityExpireAt, staleThreshold: Self.staleThresholdSeconds)
+                        refreshDates.append((purityExpireAt, willBeStale))
+                    }
+                }
+            }
+            refreshDates.sort { $0.0 < $1.0 }
+            for (dt, staleFlag) in refreshDates {
+                entries.append(
+                    OpenClashEntry(
+                        date: dt,
+                        timelineBaseDate: now,
+                        snapshot: entry.snapshot,
+                        isLoadedFromHost: true,
+                        loadErrorMessage: nil,
+                        isStale: staleFlag
+                    )
+                )
+            }
+        }
+        let next = Calendar.current.date(byAdding: .minute, value: 5, to: now) ?? now.addingTimeInterval(300)
+        completion(Timeline(entries: entries, policy: .after(next)))
     }
 }
 
@@ -88,7 +128,7 @@ struct OpenClashNativeWidgetView: View {
     private var headerRow: some View {
         HStack(spacing: 6) {
             statusIndicator(
-                raw: snap.hasDNSMissing ? "error" : snap.overallStatusRaw,
+                raw: !entry.isLoadedFromHost ? "standby" : (entry.isStale ? "offline" : (snap.hasDNSMissing ? "error" : snap.overallStatusRaw)),
                 size: 11
             )
 
@@ -143,13 +183,26 @@ struct OpenClashNativeWidgetView: View {
     // MARK: - DNS & Route Diagnostic Strip
 
     private var diagStrip: some View {
-        let tint = diagColor(snap.diagSeverityRaw)
-        let isAlert = snap.diagSeverityRaw != "ok"
-        let text = isAlert ? (snap.issues.first ?? "网络诊断异常") : snap.networkSummary
+        let effectiveSeverity: String = {
+            if !entry.isLoadedFromHost {
+                return entry.loadErrorMessage != nil ? "warning" : "ok"
+            }
+            return entry.isStale ? "warning" : snap.diagSeverityRaw
+        }()
+        let tint = diagColor(effectiveSeverity)
+        let isAlert = effectiveSeverity != "ok"
+        let text: String
+        if !entry.isLoadedFromHost {
+            text = entry.loadErrorMessage ?? "等待宿主应用启动并同步状态..."
+        } else if entry.isStale {
+            text = "状态已过期（上次 \(SharedFormatters.hmsString(from: snap.updatedAt))）· 点击唤醒"
+        } else {
+            text = isAlert ? (snap.issues.first ?? "网络诊断异常") : snap.networkSummary
+        }
 
         return Link(destination: SharedSnapshotStore.openMenuURL) {
             HStack(spacing: 5) {
-                Image(systemName: diagIcon(snap.diagSeverityRaw))
+                Image(systemName: diagIcon(effectiveSeverity))
                     .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(isFullColor ? tint : .primary)
                 Text(text)
@@ -213,10 +266,14 @@ struct OpenClashNativeWidgetView: View {
                 url: SharedSnapshotStore.settingsURL
             )
         } else if snap.groups.isEmpty {
-            let errMsg = snap.lastError ?? "未获取到分流规则，点击打开设置检查 Secret"
+            let errMsg = ProxyLogic.sanitizeSnapshotErrorMessage(snap.lastError) ?? "未获取到分流规则，点击打开设置检查 Secret"
+            let cleanDisplay = snap.resolvedAPIURL.flatMap { url -> String? in
+                let norm = ProxyLogic.normalizeControllerURL(url)
+                return norm.isEmpty ? nil : displayControllerEndpoint(norm)
+            }
             emptyBox(
                 icon: "key.fill",
-                title: snap.resolvedAPIURL != nil ? "已发现 \(snap.resolvedAPIURL!)" : "未连接到 OpenClash",
+                title: cleanDisplay != nil ? "已发现 \(cleanDisplay!)" : "未连接到 OpenClash",
                 subtitle: errMsg,
                 url: SharedSnapshotStore.settingsURL
             )
@@ -236,8 +293,12 @@ struct OpenClashNativeWidgetView: View {
     }
 
     private func purityPill(_ purity: IPPurityInfo) -> some View {
-        let c = PurityClassifier.color(for: purity.levelRaw)
-        return Text(purity.shortBadgeText)
+        let expired = purity.isExpired(referenceDate: entry.date) || purity.isExpired(referenceDate: entry.timelineBaseDate)
+        let c: Color = expired ? .secondary : PurityClassifier.color(for: purity)
+        let label = expired
+            ? (purity.countryCode.isEmpty ? "核验过期" : "核验过期·\(purity.countryCode)")
+            : purity.shortBadgeText
+        return Text(label)
             .font(.system(size: 10, weight: .semibold))
             .foregroundStyle(isFullColor ? c : .primary)
             .fixedSize(horizontal: true, vertical: false)
@@ -467,16 +528,26 @@ struct OpenClashNativeWidgetView: View {
             }
             Spacer(minLength: 4)
             if let api = snap.resolvedAPIURL {
-                Text(api.replacingOccurrences(of: "http://", with: ""))
-                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                    .foregroundStyle(secondaryTextColor)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
+                let norm = ProxyLogic.normalizeControllerURL(api)
+                if !norm.isEmpty {
+                    Text(displayControllerEndpoint(norm))
+                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(secondaryTextColor)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
             }
         }
     }
 
     // MARK: - Helpers
+
+    private func displayControllerEndpoint(_ normalizedURL: String) -> String {
+        if normalizedURL.hasPrefix("http://") {
+            return String(normalizedURL.dropFirst("http://".count))
+        }
+        return normalizedURL
+    }
 
     private func statusSymbol(_ raw: String) -> String {
         HealthStatus.fromRaw(raw).symbolName

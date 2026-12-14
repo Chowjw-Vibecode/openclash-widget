@@ -47,13 +47,17 @@ final class SystemNetworkMonitor {
         }
     }
 
-    /// 极轻量快检：仅跑一次 `scutil --dns`，用于 5~10 秒高频轮询中实时捕捉 DNS 丢失
-    func quickCheckGlobalDNS() async -> [String] {
+    /// 极轻量快检：仅跑一次 `scutil --dns`；若采集超时/失败则返回 nil，避免误判为 DNS 丢失
+    func quickCheckGlobalDNS() async -> [String]? {
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .utility).async {
                 autoreleasepool {
-                    let dnsOut = Self.runProcess("/usr/sbin/scutil", ["--dns"]).stdout
-                    let (globalDNS, _) = NetworkOutputParsers.parseScutilDNS(dnsOut)
+                    let dnsRun = SubprocessRunner.run("/usr/sbin/scutil", ["--dns"])
+                    guard !dnsRun.timedOut && dnsRun.exitCode == 0 else {
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                    let (globalDNS, _) = NetworkOutputParsers.parseScutilDNS(dnsRun.stdout)
                     continuation.resume(returning: globalDNS)
                 }
             }
@@ -63,8 +67,8 @@ final class SystemNetworkMonitor {
     func switchSystemLocation(to locationName: String) async -> (Bool, String) {
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
-                let direct = Self.runProcess("/usr/sbin/scselect", [locationName])
-                if direct.exitCode == 0 {
+                let direct = SubprocessRunner.run("/usr/sbin/scselect", [locationName])
+                if !direct.timedOut && direct.exitCode == 0 {
                     continuation.resume(returning: (true, "已切换系统网络位置到 \(locationName)"))
                     return
                 }
@@ -75,9 +79,11 @@ final class SystemNetworkMonitor {
                     do shell script "/usr/sbin/scselect " & quoted form of (item 1 of argv) with administrator privileges
                 end run
                 """
-                let auth = Self.runProcess("/usr/bin/osascript", ["-e", script, "--", locationName], timeout: 30.0)
-                if auth.exitCode == 0 {
+                let auth = SubprocessRunner.run("/usr/bin/osascript", ["-e", script, "--", locationName], timeout: 30.0)
+                if !auth.timedOut && auth.exitCode == 0 {
                     continuation.resume(returning: (true, "已切换系统网络位置到 \(locationName)"))
+                } else if auth.timedOut {
+                    continuation.resume(returning: (false, "切换系统网络位置超时"))
                 } else {
                     let msg = auth.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
                     continuation.resume(returning: (false, msg.isEmpty ? "切换系统网络位置失败" : msg))
@@ -89,21 +95,75 @@ final class SystemNetworkMonitor {
     // MARK: - Sync Collection
 
     private static func collectSync(expectedSoftRouterHost: String?) -> NetworkDiagnostics {
-        let currentLocation = runProcess("/usr/sbin/networksetup", ["-getcurrentlocation"])
+        let currentLocation = SubprocessRunner.run("/usr/sbin/networksetup", ["-getcurrentlocation"])
             .stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-        let allLocationsRaw = runProcess("/usr/sbin/networksetup", ["-listlocations"]).stdout
+        let allLocationsRaw = SubprocessRunner.run("/usr/sbin/networksetup", ["-listlocations"]).stdout
         let allLocations = allLocationsRaw
             .split(whereSeparator: \.isNewline)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
 
-        let routeOut = runProcess("/sbin/route", ["-n", "get", "default"])
-        let (defaultGateway, defaultInterface) = NetworkOutputParsers.parseDefaultRoute(routeOut.stdout)
+        let routeRun = SubprocessRunner.run("/sbin/route", ["-n", "get", "default"])
+        let route4State: RouteCheckState
+        let defaultGateway: String?
+        let ipv4Interface: String?
+        if !routeRun.timedOut && routeRun.exitCode == 0 {
+            let parsed = NetworkOutputParsers.parseDefaultRoute(routeRun.stdout)
+            defaultGateway = parsed.gateway
+            ipv4Interface = parsed.interface
+            // exitCode == 0 但无法解析出接口属于采集/解析失败，不误报为确认无路由
+            route4State = (parsed.interface != nil) ? .hasRoute : .failed
+        } else {
+            defaultGateway = nil
+            ipv4Interface = nil
+            let combined = (routeRun.stdout + "\n" + routeRun.stderr).lowercased()
+            if !routeRun.timedOut && combined.contains("not in table") {
+                route4State = .confirmedNoRoute
+            } else {
+                route4State = .failed
+            }
+        }
 
-        let dnsOut = runProcess("/usr/sbin/scutil", ["--dns"]).stdout
-        let (globalDNS, scopedDNSByDevice) = NetworkOutputParsers.parseScutilDNS(dnsOut)
+        var defaultInterface = ipv4Interface
+        var hasIPv6DefaultRoute = false
+        var route6State: RouteCheckState = .notChecked
+        if defaultInterface == nil {
+            let route6Run = SubprocessRunner.run("/sbin/route", ["-n", "get", "-inet6", "default"])
+            if !route6Run.timedOut && route6Run.exitCode == 0 {
+                let (_, v6Iface) = NetworkOutputParsers.parseDefaultRoute(route6Run.stdout)
+                if let v6Iface {
+                    defaultInterface = v6Iface
+                    hasIPv6DefaultRoute = true
+                    route6State = .hasRoute
+                } else {
+                    route6State = .failed
+                }
+            } else {
+                let combined6 = (route6Run.stdout + "\n" + route6Run.stderr).lowercased()
+                if !route6Run.timedOut && combined6.contains("not in table") {
+                    route6State = .confirmedNoRoute
+                } else {
+                    route6State = .failed
+                }
+            }
+        }
 
-        let orderOut = runProcess("/usr/sbin/networksetup", ["-listnetworkserviceorder"]).stdout
+        let routeCheckState: RouteCheckState
+        if defaultInterface != nil {
+            routeCheckState = .hasRoute
+        } else if route4State == .confirmedNoRoute && route6State == .confirmedNoRoute {
+            routeCheckState = .confirmedNoRoute
+        } else {
+            routeCheckState = .failed
+        }
+
+        let dnsRun = SubprocessRunner.run("/usr/sbin/scutil", ["--dns"])
+        let dnsOK = !dnsRun.timedOut && dnsRun.exitCode == 0
+        let (globalDNS, scopedDNSByDevice) = dnsOK
+            ? NetworkOutputParsers.parseScutilDNS(dnsRun.stdout)
+            : ([], [:])
+
+        let orderOut = SubprocessRunner.run("/usr/sbin/networksetup", ["-listnetworkserviceorder"]).stdout
         let services = NetworkOutputParsers.parseNetworkServiceOrder(orderOut)
 
         var interfaces: [NetworkInterfaceDiag] = []
@@ -119,22 +179,23 @@ final class SystemNetworkMonitor {
                 kind = .wired
             }
 
-            let ifconfigOut = runProcess("/sbin/ifconfig", [svc.device]).stdout
-            let isActive = ifconfigOut.contains("status: active")
+            let ifconfigOut = SubprocessRunner.run("/sbin/ifconfig", [svc.device]).stdout
+            let isLinkActive = ifconfigOut.contains("status: active")
             let ipFromIfconfig = NetworkOutputParsers.parseIPv4(from: ifconfigOut)
+            let ipv6FromIfconfig = NetworkOutputParsers.parseIPv6(from: ifconfigOut)
 
             var ipAddress = ipFromIfconfig
             var router: String? = nil
             var manualDNS: [String] = []
             var effectiveDNS: [String] = []
 
-            if isActive {
-                let infoOut = runProcess("/usr/sbin/networksetup", ["-getinfo", svc.serviceName]).stdout
+            if isLinkActive {
+                let infoOut = SubprocessRunner.run("/usr/sbin/networksetup", ["-getinfo", svc.serviceName]).stdout
                 let parsedInfo = NetworkOutputParsers.parseServiceInfo(infoOut)
                 if ipAddress == nil { ipAddress = parsedInfo.ip }
                 router = parsedInfo.router
 
-                let dnsSrvOut = runProcess("/usr/sbin/networksetup", ["-getdnsservers", svc.serviceName]).stdout
+                let dnsSrvOut = SubprocessRunner.run("/usr/sbin/networksetup", ["-getdnsservers", svc.serviceName]).stdout
                 manualDNS = NetworkOutputParsers.parseManualDNS(dnsSrvOut)
 
                 if let scoped = scopedDNSByDevice[svc.device], !scoped.isEmpty {
@@ -142,7 +203,7 @@ final class SystemNetworkMonitor {
                 } else if !manualDNS.isEmpty {
                     effectiveDNS = manualDNS
                 } else {
-                    let dhcpDNS = runProcess("/usr/sbin/ipconfig", ["getoption", svc.device, "domain_name_server"])
+                    let dhcpDNS = SubprocessRunner.run("/usr/sbin/ipconfig", ["getoption", svc.device, "domain_name_server"])
                         .stdout.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !dhcpDNS.isEmpty {
                         effectiveDNS = dhcpDNS
@@ -154,15 +215,18 @@ final class SystemNetworkMonitor {
                 }
             }
 
+            let hasIPv4 = (ipAddress != nil)
+            let effectiveIP = ipAddress ?? ipv6FromIfconfig
             let isDef = (svc.device == defaultInterface)
-            if isActive || kind == .wifi || isDef {
+            if isLinkActive || kind == .wifi || isDef {
                 interfaces.append(NetworkInterfaceDiag(
                     serviceName: svc.serviceName,
                     hardwarePort: svc.hardwarePort,
                     device: svc.device,
                     kind: kind,
-                    isActive: isActive && (ipAddress != nil),
-                    ipAddress: ipAddress,
+                    isActive: isLinkActive && (effectiveIP != nil),
+                    hasIPv4Address: hasIPv4,
+                    ipAddress: effectiveIP,
                     router: router,
                     manualDNS: manualDNS,
                     effectiveDNS: effectiveDNS,
@@ -181,24 +245,36 @@ final class SystemNetworkMonitor {
         var issues: [String] = []
         var severity: NetworkDiagSeverity = .ok
 
-        if defaultGateway == nil || defaultInterface == nil {
-            issues.append("默认路由丢失：当前无有效默认网关")
+        // 仅在 IPv4/IPv6 路由均确认返回 "not in table" 无路由时才报默认路由丢失；采集超时或命令错误仅提示采集失败
+        switch routeCheckState {
+        case .failed:
+            issues.append("系统路由采集失败或超时，稍后自动重试")
+            if severity == .ok { severity = .warning }
+        case .confirmedNoRoute:
+            issues.append("默认路由丢失：当前无有效默认路由")
             severity = .critical
+        case .hasRoute, .notChecked:
+            break
         }
 
-        if globalDNS.isEmpty {
+        if !dnsOK {
+            issues.append("系统 DNS 状态采集超时或失败，稍后自动重试")
+            if severity == .ok { severity = .warning }
+        } else if globalDNS.isEmpty {
             issues.append("全局 DNS 丢失：系统主解析器无可用 DNS 服务器")
             severity = .critical
         }
 
-        for iface in interfaces where iface.isActive {
-            if iface.dnsMissing {
-                issues.append("\(iface.kind.rawValue)「\(iface.serviceName)」(\(iface.device)) DNS 丢失")
-                severity = .critical
-            }
-            if iface.routerMissing {
-                issues.append("\(iface.kind.rawValue)「\(iface.serviceName)」(\(iface.device)) 缺少网关路由")
-                if severity == .ok { severity = .warning }
+        if dnsOK {
+            for iface in interfaces where iface.isActive {
+                if iface.dnsMissing {
+                    issues.append("\(iface.kind.rawValue)「\(iface.serviceName)」(\(iface.device)) DNS 丢失")
+                    severity = .critical
+                }
+                if iface.routerMissing {
+                    issues.append("\(iface.kind.rawValue)「\(iface.serviceName)」(\(iface.device)) 缺少网关路由")
+                    if severity == .ok { severity = .warning }
+                }
             }
         }
 
@@ -207,7 +283,7 @@ final class SystemNetworkMonitor {
                 issues.append("当前默认网关为 \(gw)，未指向软路由 \(expected)")
                 if severity == .ok { severity = .warning }
             }
-            if !globalDNS.isEmpty && !globalDNS.contains(expected) {
+            if dnsOK && !globalDNS.isEmpty && !globalDNS.contains(expected) {
                 issues.append("当前生效 DNS (\(globalDNS.joined(separator: ", "))) 未包含软路由 \(expected)")
                 if severity == .ok { severity = .warning }
             }
@@ -220,74 +296,12 @@ final class SystemNetworkMonitor {
             defaultGateway: defaultGateway,
             defaultInterface: defaultInterface,
             globalDNSServers: globalDNS,
+            dnsCheckState: dnsOK ? .ok : .failed,
+            routeCheckState: routeCheckState,
+            hasIPv6DefaultRoute: hasIPv6DefaultRoute,
             interfaces: interfaces,
             issues: issues,
             severity: severity
         )
-    }
-
-    // MARK: - Process Runner (Deadlock-Free + Timeout Watchdog + Locale-Invariant)
-
-    private struct ProcessResult {
-        let exitCode: Int32
-        let stdout: String
-        let stderr: String
-    }
-
-    private static func runProcess(_ launchPath: String, _ arguments: [String], timeout: TimeInterval = 5.0) -> ProcessResult {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: launchPath)
-        process.arguments = arguments
-        process.environment = [
-            "LC_ALL": "C",
-            "LANG": "C",
-            "PATH": "/usr/sbin:/sbin:/usr/bin:/bin"
-        ]
-
-        let outPipe = Pipe()
-        let errPipe = Pipe()
-        process.standardOutput = outPipe
-        process.standardError = errPipe
-
-        do {
-            try process.run()
-
-            // 超时看门狗：防止子进程挂起永久锁死轮询
-            let watchdog = DispatchWorkItem { [weak process] in
-                guard let process, process.isRunning else { return }
-                process.terminate()
-            }
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: watchdog)
-
-            // 必须在 waitUntilExit() 之前并发排空 stdout/stderr，消除 64KB 管道缓冲死锁
-            final class DataBox: @unchecked Sendable { var data = Data() }
-            let outBox = DataBox()
-            let errBox = DataBox()
-            let group = DispatchGroup()
-
-            group.enter()
-            DispatchQueue.global(qos: .utility).async {
-                outBox.data = outPipe.fileHandleForReading.readDataToEndOfFile()
-                group.leave()
-            }
-
-            group.enter()
-            DispatchQueue.global(qos: .utility).async {
-                errBox.data = errPipe.fileHandleForReading.readDataToEndOfFile()
-                group.leave()
-            }
-
-            process.waitUntilExit()
-            group.wait()
-            watchdog.cancel()
-
-            return ProcessResult(
-                exitCode: process.terminationStatus,
-                stdout: String(data: outBox.data, encoding: .utf8) ?? "",
-                stderr: String(data: errBox.data, encoding: .utf8) ?? ""
-            )
-        } catch {
-            return ProcessResult(exitCode: -1, stdout: "", stderr: error.localizedDescription)
-        }
     }
 }

@@ -2,52 +2,115 @@ import Foundation
 import OSLog
 import SharedKit
 
+typealias ConfigLoadOutcome = ProtectedConfigLoadOutcome<AppConfig>
+
 final class ConfigStore {
     static let shared = ConfigStore()
 
     private let logger = Logger(subsystem: "io.github.openclashwidget", category: "ConfigStore")
     private let fileManager = FileManager.default
-    private let configURL: URL
+    private let store: ProtectedJSONFileStore<AppConfig>
     private let launchAgentLabel = "io.github.openclashwidget"
+
+    var autoSaveBlocked: Bool { store.autoSaveBlocked }
+
+    /// 配置读取失败、解析失败或损坏恢复时的隐私安全默认值：暂停第三方 IP 纯净度外联，直至用户重新确认开启（正常首次安装仍保持默认策略）
+    static func makePrivacySafeFallbackConfig() -> AppConfig {
+        var cfg = AppConfig()
+        cfg.enableIPPurityCheck = false
+        return cfg
+    }
 
     private init() {
         let dir = SharedPaths.appSupportDirectory
         try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
-        self.configURL = dir.appendingPathComponent("config.json")
-        // 清理旧版本遗留在根目录的 snapshot.json（现已隔离至 WidgetShared/snapshot.json）
+        let configURL = dir.appendingPathComponent("config.json")
+        self.store = ProtectedJSONFileStore(
+            fileURL: configURL,
+            makeDefault: { AppConfig() },
+            makeCorruptedFallback: { ConfigStore.makePrivacySafeFallbackConfig() }
+        )
+        // 仅当旧版根目录 snapshot.json 确认为普通文件时才执行 unlink，严禁递归删除同名目录或符号链接
         let legacySnapshot = dir.appendingPathComponent("snapshot.json")
-        if fileManager.fileExists(atPath: legacySnapshot.path) {
-            try? fileManager.removeItem(at: legacySnapshot)
+        if case .failure(let err) = unlinkRegularFileOnly(at: legacySnapshot.path) {
+            logger.warning("Skipped removing non-regular legacy snapshot.json: \(err.localizedDescription, privacy: .public)")
         }
+    }
+
+    func loadOutcome() -> ConfigLoadOutcome {
+        let out = store.loadOutcome(writeFallbackOnCorruption: true)
+        switch out {
+        case .loaded:
+            break
+        case .corruptedBackedUp(_, let backupName):
+            logger.error("Failed to decode config.json (verified backup at \(backupName, privacy: .public), fallback persisted atomically under lock)")
+        case .readFailed(let msg), .corruptedBackupFailed(let msg):
+            logger.error("Protected config load block: \(msg, privacy: .public)")
+        }
+        return out
+    }
+
+    func tryRecoverIfProtected() -> AppConfig? {
+        store.tryRecoverIfProtected()
+    }
+
+    func verifyDiskBinding(expected: String, signature: (AppConfig) -> String?) -> DiskBindingCheck<AppConfig> {
+        store.verifyDiskBinding(expected: expected, signature: signature)
     }
 
     func load() -> AppConfig {
-        guard fileManager.fileExists(atPath: configURL.path) else {
-            return AppConfig()
-        }
-        do {
-            let data = try Data(contentsOf: configURL)
-            guard !data.isEmpty else { return AppConfig() }
-            return try JSONDecoder().decode(AppConfig.self, from: data)
-        } catch {
-            // 配置损坏时先备份再回退默认配置，避免下次保存静默覆盖原始配置
-            let backupURL = configURL.deletingLastPathComponent()
-                .appendingPathComponent("config.json.bak-\(Int(Date().timeIntervalSince1970))")
-            try? fileManager.copyItem(at: configURL, to: backupURL)
-            logger.error("Failed to decode config.json (backed up to \(backupURL.lastPathComponent)): \(error.localizedDescription)")
-            return AppConfig()
+        switch loadOutcome() {
+        case .loaded(let cfg), .corruptedBackedUp(let cfg, _):
+            return cfg
+        case .readFailed, .corruptedBackupFailed:
+            return Self.makePrivacySafeFallbackConfig()
         }
     }
 
-    func save(_ config: AppConfig) {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        do {
-            let data = try encoder.encode(config)
-            try data.write(to: configURL, options: .atomic)
-        } catch {
-            logger.error("Failed to save config.json: \(error.localizedDescription)")
+    @discardableResult
+    func save(_ config: AppConfig, allowOverwriteProtected: Bool = false) -> Bool {
+        let ok = store.save(config, allowOverwriteProtected: allowOverwriteProtected)
+        if !ok {
+            logger.warning("Failed or blocked saving config.json (protected=\(self.autoSaveBlocked))")
         }
+        return ok
+    }
+
+    func saveMergedIfProtected(_ mutate: (inout AppConfig) -> Void, fallbackConfig: AppConfig) -> AppConfig? {
+        store.saveMergedIfProtected(mutate, fallbackValue: fallbackConfig)
+    }
+
+    func transactMerged<R>(
+        fallbackConfig: AppConfig,
+        _ transaction: (inout AppConfig) -> Result<R, SecretFileError>
+    ) -> Result<(committed: AppConfig, output: R), SecretFileError> {
+        store.transactMerged(fallbackValue: fallbackConfig, transaction)
+    }
+
+    func commitProfileSecretTransaction(
+        secretsURL: URL,
+        fallbackConfig: AppConfig,
+        locationName: String,
+        explicitSecret: String?,
+        validateBeforeMutation: ((_ liveConfig: AppConfig) -> String?)? = nil,
+        applyProfileMutation: (_ liveConfig: inout AppConfig, _ resolvedSecretKey: String?) -> Void
+    ) -> Result<(committed: AppConfig, cleanupWarning: String?), SecretFileError> {
+        store.commitProfileSecretTransaction(
+            secretsURL: secretsURL,
+            fallbackValue: fallbackConfig,
+            locationName: locationName,
+            explicitSecret: explicitSecret,
+            validateBeforeMutation: validateBeforeMutation,
+            extractLiveSecretKey: { cfg, loc in
+                cfg.profiles[loc]?.secretKey
+            },
+            applyProfileMutation: applyProfileMutation,
+            isSecretKeyReferenced: { cfg, candidateKey in
+                cfg.profiles.values.contains { p in
+                    (p.secretKey ?? p.locationName) == candidateKey
+                }
+            }
+        )
     }
 
     private var launchAgentURL: URL {
@@ -57,13 +120,26 @@ final class ConfigStore {
     }
 
     func isLaunchAtLoginEnabled() -> Bool {
-        fileManager.fileExists(atPath: launchAgentURL.path)
+        var st = Darwin.stat()
+        return Darwin.lstat(launchAgentURL.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG
     }
 
-    func setLaunchAtLogin(_ enabled: Bool) {
+    @discardableResult
+    func setLaunchAtLogin(_ enabled: Bool) -> Bool {
         if !enabled {
-            try? fileManager.removeItem(at: launchAgentURL)
-            return
+            switch unlinkRegularFileOnly(at: launchAgentURL.path) {
+            case .success:
+                return true
+            case .failure(let error):
+                logger.error("Refused or failed to unlink LaunchAgent plist: \(error.localizedDescription, privacy: .public)")
+                return false
+            }
+        }
+
+        var existingSt = Darwin.stat()
+        if Darwin.lstat(launchAgentURL.path, &existingSt) == 0 && (existingSt.st_mode & S_IFMT) != S_IFREG {
+            logger.error("LaunchAgent path is occupied by a non-regular file or directory; refusing overwrite")
+            return false
         }
 
         let dir = launchAgentURL.deletingLastPathComponent()
@@ -85,8 +161,10 @@ final class ConfigStore {
             ]
             let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
             try data.write(to: launchAgentURL, options: .atomic)
+            return true
         } catch {
             logger.error("Failed to write LaunchAgent plist: \(error.localizedDescription)")
+            return false
         }
     }
 }

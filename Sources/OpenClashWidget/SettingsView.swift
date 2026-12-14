@@ -46,9 +46,23 @@ struct SettingsView: View {
     @State private var draggingRegion: String? = nil
 
     @State private var fetchedGroups: [String] = []
+    @State private var hasTestedGroupsForDraft: Bool = false
+    private static let reloadMessage = "磁盘授权已变化或无法核验，请重新加载配置后再测试连接"
     @State private var testResultMessage: String? = nil
     @State private var testResultSuccess: Bool = false
     @State private var isTesting: Bool = false
+    @State private var testTask: Task<Void, Never>? = nil
+    @State private var confirmedEndpointURL: String = ""
+    @State private var testRequestGeneration: UInt64 = 0
+    @State private var secretLoadGeneration: UInt64 = 0
+    @State private var isLoadingSecret: Bool = false
+    @State private var saveRequestGeneration: UInt64 = 0
+    @State private var secretEditedByUser: Bool = false
+    @State private var secretLoadError: String? = nil
+    @State private var loadedWhileProtected: Bool = false
+    @State private var loadedControllerSignature: String = ""
+    @State private var loadedAuthorizedAPIURL: String = ""
+    @State private var loadedAutoDiscoverAPI: Bool = true
 
     var body: some View {
         VStack(spacing: 0) {
@@ -75,24 +89,62 @@ struct SettingsView: View {
             }
             loadFields(for: selectedLocation)
         }
+        .onChange(of: effectiveTestBaseURL) { _, _ in
+            // 解绑也会改变识别地址，保留本次核验失败的重新加载提示。
+            let needsReload = testResultMessage == Self.reloadMessage
+            invalidateConnectionTestState()
+            if needsReload { testResultMessage = Self.reloadMessage }
+        }
     }
 
     private var allLocations: [String] {
         appState.availableLocationNames
     }
 
+    private var parsedValidDraftPort: Int? {
+        ProxyLogic.parseValidPort(apiPortText)
+    }
+
+    private var draftMatchingConfirmedEndpointURL: String {
+        guard autoDiscoverAPI else { return confirmedEndpointURL }
+        guard let validPort = parsedValidDraftPort,
+              !confirmedEndpointURL.isEmpty,
+              OpenClashClient.matchesPort(confirmedEndpointURL, expectedPort: validPort) else {
+            return ""
+        }
+        return confirmedEndpointURL
+    }
+
     private var effectiveTestBaseURL: String {
-        let port = Int(apiPortText.trimmingCharacters(in: .whitespaces)) ?? 9090
-        let draft = LocationProfile(
-            locationName: selectedLocation,
-            enabled: enabled,
-            autoDiscoverAPI: autoDiscoverAPI,
-            apiPort: port,
-            apiBaseURL: apiBaseURL.trimmingCharacters(in: .whitespacesAndNewlines),
-            pinnedGroups: pinnedGroups,
-            testURL: testURL
-        )
-        return appState.resolveAPIBaseURL(for: draft, diag: appState.diagnostics) ?? ""
+        if autoDiscoverAPI {
+            guard let validPort = parsedValidDraftPort else { return "" }
+            let draft = LocationProfile(
+                locationName: selectedLocation,
+                enabled: enabled,
+                autoDiscoverAPI: true,
+                apiPort: validPort,
+                apiBaseURL: "",
+                authorizedAPIURL: draftMatchingConfirmedEndpointURL,
+                pinnedGroups: pinnedGroups,
+                testURL: testURL
+            )
+            return appState.resolveAPIBaseURL(for: draft, diag: appState.diagnostics) ?? ""
+        } else {
+            let trimmed = apiBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? "" : OpenClashClient.normalizeControllerURL(trimmed)
+        }
+    }
+
+    private func invalidateConnectionTestState() {
+        testRequestGeneration &+= 1
+        saveRequestGeneration &+= 1
+        testTask?.cancel()
+        testTask = nil
+        isTesting = false
+        testResultMessage = nil
+        testResultSuccess = false
+        fetchedGroups = []
+        hasTestedGroupsForDraft = false
     }
 
     private var sidebar: some View {
@@ -146,6 +198,15 @@ struct SettingsView: View {
                     VStack(alignment: .leading, spacing: 10) {
                         Toggle("自动从当前 DNS / 默认网关识别 API 地址（推荐）", isOn: $autoDiscoverAPI)
                             .toggleStyle(.checkbox)
+                            .onChange(of: autoDiscoverAPI) { _, isAuto in
+                                invalidateConnectionTestState()
+                                if isAuto == loadedAutoDiscoverAPI,
+                                   !isAuto || (parsedValidDraftPort.map { OpenClashClient.matchesPort(loadedAuthorizedAPIURL, expectedPort: $0) } ?? false) {
+                                    confirmedEndpointURL = loadedAuthorizedAPIURL
+                                } else {
+                                    confirmedEndpointURL = ""
+                                }
+                            }
 
                         if autoDiscoverAPI {
                             LabeledContent("控制端端口") {
@@ -153,9 +214,22 @@ struct SettingsView: View {
                                     TextField("9090", text: $apiPortText)
                                         .textFieldStyle(.roundedBorder)
                                         .frame(width: 80)
-                                    Text("当前识别：\(effectiveTestBaseURL.isEmpty ? "暂无内网 DNS/网关" : effectiveTestBaseURL)")
+                                        .onChange(of: apiPortText) { _, _ in
+                                            invalidateConnectionTestState()
+                                            if let validPort = parsedValidDraftPort {
+                                                if loadedAutoDiscoverAPI,
+                                                   OpenClashClient.matchesPort(loadedAuthorizedAPIURL, expectedPort: validPort) {
+                                                    confirmedEndpointURL = loadedAuthorizedAPIURL
+                                                } else if !OpenClashClient.matchesPort(confirmedEndpointURL, expectedPort: validPort) {
+                                                    confirmedEndpointURL = ""
+                                                }
+                                            } else {
+                                                confirmedEndpointURL = ""
+                                            }
+                                        }
+                                    Text(parsedValidDraftPort == nil ? "端口无效（请输入 1–65535 整数）" : "当前识别：\(effectiveTestBaseURL.isEmpty ? "暂无内网 DNS/网关" : effectiveTestBaseURL)")
                                         .font(.system(size: 11, design: .monospaced))
-                                        .foregroundStyle(.secondary)
+                                        .foregroundStyle(parsedValidDraftPort == nil ? HealthStatus.error.color : .secondary)
                                         .lineLimit(1)
                                 }
                             }
@@ -163,12 +237,37 @@ struct SettingsView: View {
                             LabeledContent("手动 API 地址") {
                                 TextField("http://192.168.1.2:9090", text: $apiBaseURL)
                                     .textFieldStyle(.roundedBorder)
+                                    .onChange(of: apiBaseURL) { _, _ in
+                                        invalidateConnectionTestState()
+                                    }
                             }
                         }
 
                         LabeledContent("Secret 密钥") {
-                            SecureField("如软路由设了密码请填入（仅本用户可读）", text: $secret)
+                            VStack(alignment: .leading, spacing: 4) {
+                                SecureField(
+                                    "如软路由设了密码请填入（仅本用户可读）",
+                                    text: Binding(
+                                        get: { secret },
+                                        set: { newVal in
+                                            if secret != newVal {
+                                                secret = newVal
+                                                secretEditedByUser = true
+                                                isLoadingSecret = false
+                                                secretLoadError = nil
+                                                invalidateConnectionTestState()
+                                            }
+                                        }
+                                    )
+                                )
                                 .textFieldStyle(.roundedBorder)
+                                if let loadErr = secretLoadError, !secretEditedByUser {
+                                    Text("密钥存储暂不可读（\(loadErr)）；未修改此项时保存不会清空原密钥。")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(HealthStatus.slow.color)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
                         }
                         LabeledContent("Web 后台地址") {
                             VStack(alignment: .leading, spacing: 5) {
@@ -245,7 +344,7 @@ struct SettingsView: View {
                                     Text("测试连接并拉取分流组")
                                 }
                             }
-                            .disabled(effectiveTestBaseURL.isEmpty || isTesting)
+                            .disabled(effectiveTestBaseURL.isEmpty || isTesting || isLoadingSecret)
 
                             if let msg = testResultMessage {
                                 Text(msg)
@@ -384,13 +483,7 @@ struct SettingsView: View {
             Toggle("IP 纯净度", isOn: Binding(
                 get: { appState.config.enableIPPurityCheck },
                 set: { val in
-                    appState.config.enableIPPurityCheck = val
-                    appState.saveConfig()
-                    if val {
-                        Task { await appState.refreshIPPurity(force: true) }
-                    } else {
-                        appState.publishWidgetSnapshot(force: true)
-                    }
+                    appState.setIPPurityCheckEnabled(val)
                 }
             ))
             .toggleStyle(.checkbox)
@@ -399,9 +492,7 @@ struct SettingsView: View {
             Picker("刷新", selection: Binding(
                 get: { appState.config.refreshIntervalSeconds },
                 set: { val in
-                    appState.config.refreshIntervalSeconds = val
-                    appState.saveConfig()
-                    appState.restartPollingLoop()
+                    appState.setRefreshInterval(val)
                 }
             )) {
                 Text("5秒").tag(5)
@@ -472,7 +563,7 @@ struct SettingsView: View {
     }
 
     private var mergedCandidateGroups: [String] {
-        if !fetchedGroups.isEmpty { return fetchedGroups }
+        if hasTestedGroupsForDraft { return fetchedGroups }
         if selectedLocation == appState.activeLocationName && !appState.orderedGroups.isEmpty {
             return appState.orderedGroups
         }
@@ -491,7 +582,12 @@ struct SettingsView: View {
     }
 
     private func loadFields(for location: String) {
+        _ = appState.tryRecoverProtectedConfig()
+        loadedWhileProtected = ConfigStore.shared.autoSaveBlocked
         let p = appState.profile(for: location)
+        loadedControllerSignature = AppState.profileBindingSignature(for: p)
+        loadedAuthorizedAPIURL = OpenClashClient.normalizeControllerURL(p.authorizedAPIURL)
+        loadedAutoDiscoverAPI = p.autoDiscoverAPI
         enabled = p.enabled
         autoDiscoverAPI = p.autoDiscoverAPI
         apiPortText = String(p.apiPort)
@@ -502,8 +598,37 @@ struct SettingsView: View {
         statusBarGroups = p.statusBarGroups
         priorityKeywordsText = appState.config.priorityKeywords.joined(separator: ", ")
         regionOrder = appState.config.regionOrder.isEmpty ? ["SG", "HK", "US", "JP", "TW"] : appState.config.regionOrder
-        secret = SecretStore.loadSecret(for: location)
+        secretEditedByUser = false
+        secret = ""
+        secretLoadError = nil
+        isLoadingSecret = true
+        confirmedEndpointURL = OpenClashClient.normalizeControllerURL(p.authorizedAPIURL)
+        testRequestGeneration &+= 1
+        saveRequestGeneration &+= 1
+        secretLoadGeneration &+= 1
+        let loadGen = secretLoadGeneration
+        Task.detached(priority: .userInitiated) {
+            let state = SecretStore.loadSecretState(for: p, lockTimeout: 0.3)
+            await MainActor.run {
+                guard self.selectedLocation == location,
+                      self.secretLoadGeneration == loadGen else { return }
+                self.isLoadingSecret = false
+                guard !self.secretEditedByUser else { return }
+                switch state {
+                case .loaded(let val):
+                    self.secret = val
+                    self.secretLoadError = nil
+                case .unavailable(let err):
+                    self.secret = ""
+                    self.secretLoadError = err
+                }
+            }
+        }
+        testTask?.cancel()
+        testTask = nil
+        isTesting = false
         fetchedGroups = (location == appState.activeLocationName) ? appState.orderedGroups : []
+        hasTestedGroupsForDraft = false
         testResultMessage = nil
     }
 
@@ -513,15 +638,88 @@ struct SettingsView: View {
         pinnedGroups.swapAt(index, target)
     }
 
+    @MainActor
+    private func requestEndpointAuthConfirmation(baseURL: String, locationName: String) -> Bool {
+        let norm = OpenClashClient.normalizeControllerURL(baseURL)
+        let alert = NSAlert()
+        alert.messageText = "确认绑定授信控制器"
+        alert.informativeText = "检测到局域网地址 \(norm) 需要密钥认证。是否确认将其绑定为位置「\(locationName)」的授信控制器并发送 Secret？"
+        alert.addButton(withTitle: "确认绑定并连接")
+        alert.addButton(withTitle: "取消")
+        NSApp.activate(ignoringOtherApps: true)
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
     private func saveCurrentProfile() {
-        let port = Int(apiPortText.trimmingCharacters(in: .whitespaces)) ?? 9090
-        let existingCustomOrders = appState.profile(for: selectedLocation).customCandidateOrders
+        // 在保存尝试最开头递增代次，确保同步失败提前返回时，前一次保存的晚到异步回执已失效
+        saveRequestGeneration &+= 1
+        let saveReqGen = saveRequestGeneration
+        let targetLocation = selectedLocation
+
+        // 若打开设置页时原配置处于保护不可读状态，严禁用空白默认表单直接覆盖原档案未编辑字段：
+        // 先尝试重读恢复原配置并刷新表单供用户核对确认；若仍不可读则直接拒绝覆盖。
+        if loadedWhileProtected || ConfigStore.shared.autoSaveBlocked {
+            if appState.tryRecoverProtectedConfig() {
+                loadFields(for: selectedLocation)
+                testResultSuccess = false
+                testResultMessage = "原配置文件已恢复可读并重新载入，请核对当前表单后再次点击保存"
+            } else {
+                testResultSuccess = false
+                testResultMessage = "原配置文件受保护且暂不可读，已阻止覆盖以保护原配置"
+            }
+            return
+        }
+
+        let existingProfile = appState.profile(for: selectedLocation)
+        let port: Int
+        if autoDiscoverAPI {
+            guard let validPort = parsedValidDraftPort else {
+                testResultSuccess = false
+                testResultMessage = "控制端端口无效，请输入 1–65535 之间的整数"
+                return
+            }
+            port = validPort
+        } else {
+            port = parsedValidDraftPort ?? existingProfile.apiPort
+        }
+        let existingCustomOrders = existingProfile.customCandidateOrders
+        let rawTrimmedManual = apiBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedManual: String
+        if !autoDiscoverAPI {
+            let normalizedManual = OpenClashClient.normalizeControllerURL(rawTrimmedManual)
+            guard !normalizedManual.isEmpty else {
+                testResultSuccess = false
+                testResultMessage = "手动 API 地址无效，请输入合法的 http:// 或 https:// 控制器地址（端口 1–65535）"
+                return
+            }
+            trimmedManual = normalizedManual
+        } else {
+            trimmedManual = rawTrimmedManual.isEmpty ? "" : OpenClashClient.normalizeControllerURL(rawTrimmedManual)
+        }
+
+        // 仅在用户显式手动填写地址、或已确认与当前端口一致的自动发现地址时持久化 authorizedAPIURL；
+        // 若自动发现端口已变更且尚未确认新端口端点，清空旧端口授权以触发新端口发现与确认（保存前不影响原运行配置）。
+        let nextAuthorized: String
+        if secretEditedByUser && secret.isEmpty {
+            nextAuthorized = ""
+        } else if !autoDiscoverAPI {
+            nextAuthorized = trimmedManual.isEmpty ? "" : OpenClashClient.normalizeControllerURL(trimmedManual)
+        } else if !draftMatchingConfirmedEndpointURL.isEmpty {
+            nextAuthorized = draftMatchingConfirmedEndpointURL
+        } else if loadedAutoDiscoverAPI,
+                  OpenClashClient.matchesPort(loadedAuthorizedAPIURL, expectedPort: port) {
+            nextAuthorized = loadedAuthorizedAPIURL
+        } else {
+            nextAuthorized = ""
+        }
+
         let updated = LocationProfile(
             locationName: selectedLocation,
             enabled: enabled,
             autoDiscoverAPI: autoDiscoverAPI,
             apiPort: port,
-            apiBaseURL: apiBaseURL.trimmingCharacters(in: .whitespacesAndNewlines),
+            apiBaseURL: trimmedManual,
+            authorizedAPIURL: nextAuthorized,
             pinnedGroups: pinnedGroups,
             statusBarGroups: statusBarGroups,
             customCandidateOrders: existingCustomOrders,
@@ -532,34 +730,262 @@ struct SettingsView: View {
             .split(whereSeparator: { $0 == "," || $0 == "，" })
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
-        appState.config.priorityKeywords = keywords
-        appState.config.regionOrder = regionOrder
-        appState.updateProfile(updated, secret: secret)
+        // 无论是否编辑 Secret 字段，均在原子保存事务内校验磁盘上的控制器身份与密钥引用未被外部篡改，防止旧表单将新/旧密钥绑定到外部新增控制器
+        let secretToSave: String? = secretEditedByUser ? secret : nil
+        if let err = appState.updateProfile(
+            updated,
+            secret: secretToSave,
+            priorityKeywords: keywords,
+            regionOrder: regionOrder,
+            expectedLoadedControllerSignature: loadedControllerSignature
+        ) {
+            if err == "STALE_PROFILE_CONFLICT" {
+                if let latest = ConfigStore.shared.tryRecoverIfProtected() ?? (ConfigStore.shared.autoSaveBlocked ? nil : ConfigStore.shared.load()) {
+                    appState.applyCommittedOrRecoveredConfig(latest, scheduleRefreshIfControllerChanged: true)
+                }
+                loadFields(for: selectedLocation)
+                testResultSuccess = false
+                testResultMessage = "当前位置的磁盘配置或密钥已在外部更新，已重新加载最新配置，请核对后再保存"
+            } else {
+                testResultSuccess = false
+                testResultMessage = err
+            }
+            return
+        }
+        let committedAfterSave = appState.profile(for: selectedLocation)
+        loadedControllerSignature = AppState.profileBindingSignature(for: committedAfterSave)
+        loadedAuthorizedAPIURL = OpenClashClient.normalizeControllerURL(committedAfterSave.authorizedAPIURL)
+        loadedAutoDiscoverAPI = committedAfterSave.autoDiscoverAPI
+        let didEditSecret = secretEditedByUser
+        secretEditedByUser = false
+        secretLoadGeneration &+= 1
+        // 每次保存成功后同步窗口授权草稿，并立即作废旧测试任务与在途旧密钥回填（防止迟到的旧密钥覆盖刚保存的新密钥）；
+        // 若用户未编辑密钥即提前保存，立即按已提交档案重新异步加载当前密钥，并在回填完成前暂停认证测试避免误报 401。
+        if !didEditSecret {
+            isLoadingSecret = true
+            let committedProfile = appState.profile(for: targetLocation)
+            let reloadGen = secretLoadGeneration
+            Task.detached(priority: .userInitiated) {
+                let state = SecretStore.loadSecretState(for: committedProfile, lockTimeout: 0.3)
+                await MainActor.run {
+                    guard self.selectedLocation == targetLocation,
+                          self.secretLoadGeneration == reloadGen else { return }
+                    self.isLoadingSecret = false
+                    guard !self.secretEditedByUser else { return }
+                    switch state {
+                    case .loaded(let val):
+                        self.secret = val
+                        self.secretLoadError = nil
+                    case .unavailable(let err):
+                        self.secret = ""
+                        self.secretLoadError = err
+                    }
+                }
+            }
+        } else {
+            isLoadingSecret = false
+        }
+        confirmedEndpointURL = OpenClashClient.normalizeControllerURL(nextAuthorized)
+        testRequestGeneration &+= 1
+        testTask?.cancel()
+        testTask = nil
+        isTesting = false
+
+        let savedGeneration = appState.configGeneration
         testResultSuccess = true
-        testResultMessage = "已保存并同步到原生小组件"
+        testResultMessage = "配置已保存，正在同步状态..."
+        Task {
+            await appState.waitForRefresh(minGeneration: savedGeneration, reason: "保存配置同步")
+            let synced = await appState.publishWidgetSnapshotAsync(force: true)
+            await MainActor.run {
+                guard self.saveRequestGeneration == saveReqGen && self.selectedLocation == targetLocation else {
+                    return
+                }
+                if synced {
+                    self.testResultSuccess = true
+                    self.testResultMessage = "已保存并同步到原生小组件"
+                } else {
+                    self.testResultSuccess = false
+                    self.testResultMessage = "配置已保存，但写入原生小组件快照失败"
+                }
+            }
+        }
     }
 
     private func testConnectionAndFetchGroups() {
-        let base = effectiveTestBaseURL
+        guard !isLoadingSecret else {
+            testResultSuccess = false
+            testResultMessage = "正在加载已保存的 Secret，请稍候再测试连接"
+            return
+        }
+        guard secretLoadError == nil || secretEditedByUser else {
+            testResultSuccess = false
+            testResultMessage = "本地密钥读取失败，无法使用已保存 Secret 测试；请先排查密钥权限或手动重新输入 Secret"
+            return
+        }
+        let signature = loadedControllerSignature
+        guard !loadedWhileProtected,
+              appState.verifyControllerBinding(location: selectedLocation, signature: signature, requireActive: false) else {
+            invalidateConnectionTestState()
+            if !ConfigStore.shared.autoSaveBlocked,
+               loadedWhileProtected || AppState.profileBindingSignature(for: appState.profile(for: selectedLocation)) != signature {
+                loadFields(for: selectedLocation)
+            }
+            testResultMessage = Self.reloadMessage
+            return
+        }
+        // 新发起连接测试立即作废前一次保存的迟到同步回执，防止旧保存成功提示覆盖本次测试失败
+        saveRequestGeneration &+= 1
+        if autoDiscoverAPI && parsedValidDraftPort == nil {
+            invalidateConnectionTestState()
+            testResultSuccess = false
+            testResultMessage = "控制端端口无效，请输入 1–65535 之间的整数"
+            return
+        }
+        if !autoDiscoverAPI {
+            let rawManual = apiBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            if rawManual.isEmpty || !ProxyLogic.isValidControllerBaseURL(rawManual) {
+                invalidateConnectionTestState()
+                testResultSuccess = false
+                testResultMessage = rawManual.isEmpty
+                    ? "请先输入手动 API 地址"
+                    : "手动 API 地址无效，请输入合法的 http:// 或 https:// 控制器地址（端口 1–65535）"
+                return
+            }
+        }
+        // 锁定本次测试的档案、实际解析地址、端口、模式、密钥、初始授权态与单调请求编号，任何参数或识别地址变动立即作废在途测试
+        testRequestGeneration &+= 1
+        let reqGen = testRequestGeneration
+        let targetLocation = selectedLocation
+        let testedAutoMode = autoDiscoverAPI
+        let testedPortText = apiPortText
+        let testedManualURL = apiBaseURL
+        let base = OpenClashClient.normalizeControllerURL(effectiveTestBaseURL)
         let sec = secret
+        let isManual = !autoDiscoverAPI
+        let initialConfirmed = draftMatchingConfirmedEndpointURL
+
+        testTask?.cancel()
+        if base.isEmpty {
+            isTesting = false
+            testResultSuccess = false
+            testResultMessage = isManual ? "手动 API 地址无效" : "暂未识别到可用内网控制器地址"
+            return
+        }
         isTesting = true
         testResultMessage = nil
-        Task {
+        testTask = Task {
+            let finishIfCurrentGeneration: () async -> Void = {
+                await MainActor.run {
+                    if self.testRequestGeneration == reqGen {
+                        self.isTesting = false
+                        self.testTask = nil
+                    }
+                }
+            }
+            let matchesCurrentForm: @MainActor () -> Bool = {
+                guard self.testRequestGeneration == reqGen
+                    && self.selectedLocation == targetLocation
+                    && self.autoDiscoverAPI == testedAutoMode
+                    && self.apiPortText == testedPortText
+                    && self.apiBaseURL == testedManualURL
+                    && self.secret == sec
+                    && self.loadedControllerSignature == signature
+                    && OpenClashClient.normalizeControllerURL(self.effectiveTestBaseURL) == base else { return false }
+                guard self.appState.verifyControllerBinding(location: targetLocation, signature: signature, requireActive: false) else {
+                    self.invalidateConnectionTestState()
+                    self.testResultMessage = Self.reloadMessage
+                    return false
+                }
+                return true
+            }
             do {
-                let ver = try await appState.client.fetchVersion(baseURL: base, secret: sec)
-                let res = try await appState.client.fetchProxies(baseURL: base, secret: sec)
+                let probe = await appState.client.probeControllerIdentity(baseURL: base)
+                let stillValidBeforeAuth = await MainActor.run { matchesCurrentForm() }
+                guard stillValidBeforeAuth else {
+                    await finishIfCurrentGeneration()
+                    return
+                }
+
+                var isAuthorized = isManual || (!initialConfirmed.isEmpty && initialConfirmed == base)
+                if case .requiresClashAuth = probe, !sec.isEmpty, !isAuthorized {
+                    let approved = await MainActor.run { () -> Bool in
+                        guard matchesCurrentForm() else { return false }
+                        return self.requestEndpointAuthConfirmation(baseURL: base, locationName: targetLocation)
+                    }
+                    let stillValidAfterModal = await MainActor.run { matchesCurrentForm() }
+                    guard stillValidAfterModal else {
+                        await finishIfCurrentGeneration()
+                        return
+                    }
+                    guard approved else {
+                        await MainActor.run {
+                            guard matchesCurrentForm() else { return }
+                            self.testResultSuccess = false
+                            self.testResultMessage = "已取消向未授信地址发送密钥"
+                        }
+                        await finishIfCurrentGeneration()
+                        return
+                    }
+                    isAuthorized = true
+                    await MainActor.run {
+                        guard matchesCurrentForm() else { return }
+                        self.confirmedEndpointURL = base
+                    }
+                }
+
+                let stillValidBeforeSend = await MainActor.run { matchesCurrentForm() }
+                guard stillValidBeforeSend else {
+                    await finishIfCurrentGeneration()
+                    return
+                }
+
+                let confirmedNow = isAuthorized
+                let (target, ver) = try await appState.client.connectAuthorizedTarget(
+                    baseURL: base,
+                    authorizeSecretBeforeSend: { normalizedURL in
+                        try Task.checkCancellation()
+                        return try await MainActor.run {
+                            try Task.checkCancellation()
+                            guard matchesCurrentForm() else {
+                                throw CancellationError()
+                            }
+                            let allowed = isManual || (confirmedNow && self.draftMatchingConfirmedEndpointURL == normalizedURL)
+                            guard allowed else {
+                                throw OpenClashAPIError.unauthorizedEndpoint(normalizedURL)
+                            }
+                            guard !sec.isEmpty else {
+                                throw OpenClashAPIError.httpError(401, "")
+                            }
+                            return sec
+                        }
+                    },
+                    isStillAuthorized: {
+                        if Task.isCancelled { return false }
+                        return await MainActor.run {
+                            !Task.isCancelled && matchesCurrentForm()
+                        }
+                    }
+                )
+                let res = try await appState.client.fetchProxies(target: target)
                 await MainActor.run {
+                    guard matchesCurrentForm() else { return }
                     self.fetchedGroups = res.orderedGroups
+                    self.hasTestedGroupsForDraft = true
                     self.testResultSuccess = true
-                    self.testResultMessage = "连接成功（\(ver)，发现 \(res.orderedGroups.count) 个分流组）"
-                    self.isTesting = false
+                    let authNote = target.requiresAuth ? "已授信认证" : "免密钥连接"
+                    self.testResultMessage = "连接成功（\(ver)，\(authNote)，发现 \(res.orderedGroups.count) 个分流组）"
                 }
+                await finishIfCurrentGeneration()
             } catch {
-                await MainActor.run {
-                    self.testResultSuccess = false
-                    self.testResultMessage = error.localizedDescription
-                    self.isTesting = false
+                if !(error is CancellationError) {
+                    await MainActor.run {
+                        guard matchesCurrentForm() else { return }
+                        self.testResultSuccess = false
+                        self.testResultMessage = error.localizedDescription
+                    }
                 }
+                await finishIfCurrentGeneration()
             }
         }
     }

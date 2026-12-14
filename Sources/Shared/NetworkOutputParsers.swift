@@ -74,6 +74,20 @@ public enum NetworkOutputParsers {
         return (gw, iface)
     }
 
+    private static func isSupplementalResolver(_ lines: [String]) -> Bool {
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard trimmed.lowercased().hasPrefix("flags") else { continue }
+            guard let colonIdx = trimmed.firstIndex(of: ":") else { continue }
+            let rawFlags = trimmed[trimmed.index(after: colonIdx)...]
+            let tokens = rawFlags.split { $0 == "," || $0.isWhitespace }
+            if tokens.contains(where: { $0.caseInsensitiveCompare("Supplemental") == .orderedSame }) {
+                return true
+            }
+        }
+        return false
+    }
+
     public static func parseScutilDNS(_ text: String) -> (global: [String], scoped: [String: [String]]) {
         var globalDNS: [String] = []
         var scopedDNS: [String: [String]] = [:]
@@ -83,9 +97,10 @@ public enum NetworkOutputParsers {
         let scopedSection = sections.count > 1 ? sections[1] : ""
 
         let globalBlocks = Array(globalSection.components(separatedBy: "resolver #").dropFirst())
-        // 优先解析不带特定 domain 的全局默认 resolver
+        // 先仅按 flags 行精确标记排除所有 Supplemental 分域解析器，再优先解析不带 domain 的全局默认 resolver
         for block in globalBlocks {
             let lines = block.components(separatedBy: .newlines)
+            if isSupplementalResolver(lines) { continue }
             let hasDomain = lines.contains { $0.trimmingCharacters(in: .whitespaces).hasPrefix("domain") }
             if hasDomain { continue }
             for line in lines {
@@ -94,11 +109,15 @@ public enum NetworkOutputParsers {
                 }
             }
         }
-        // 兜底：部分企业/DHCP 搜索域环境主 resolver #1 会带 domain 行，避免误报全局 DNS 丢失
-        if globalDNS.isEmpty, let firstBlock = globalBlocks.first {
-            for line in firstBlock.components(separatedBy: .newlines) {
-                if let ip = parseNameserverLine(line), !globalDNS.contains(ip) {
-                    globalDNS.append(ip)
+        // 兜底：部分 DHCP 搜索域环境主 resolver #1 会带 domain 行，但同样严格按 flags 行排除 Supplemental
+        if globalDNS.isEmpty,
+           let firstBlock = globalBlocks.first {
+            let firstLines = firstBlock.components(separatedBy: .newlines)
+            if !isSupplementalResolver(firstLines) {
+                for line in firstLines {
+                    if let ip = parseNameserverLine(line), !globalDNS.contains(ip) {
+                        globalDNS.append(ip)
+                    }
                 }
             }
         }
@@ -152,6 +171,26 @@ public enum NetworkOutputParsers {
             }
         }
         return nil
+    }
+
+    public static func parseIPv6(from ifconfigOut: String) -> String? {
+        var linkLocalFallback: String? = nil
+        for line in ifconfigOut.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard trimmed.hasPrefix("inet6 ") else { continue }
+            if trimmed.contains("tentative") || trimmed.contains("duplicated") { continue }
+            let parts = trimmed.split(separator: " ")
+            guard parts.count >= 2 else { continue }
+            let raw = String(parts[1])
+            let addr = raw.split(separator: "%").first.map(String.init) ?? raw
+            if addr == "::1" || addr.isEmpty { continue }
+            if addr.lowercased().hasPrefix("fe80:") {
+                if linkLocalFallback == nil { linkLocalFallback = addr }
+            } else {
+                return addr
+            }
+        }
+        return linkLocalFallback
     }
 
     public static func parseServiceInfo(_ text: String) -> (ip: String?, router: String?) {

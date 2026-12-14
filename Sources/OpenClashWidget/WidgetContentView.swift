@@ -352,9 +352,22 @@ struct WidgetContentView: View {
                     .font(.system(size: 10.5, weight: .medium))
                     .foregroundStyle(.secondary)
                 Spacer()
-                Text(appState.diagnostics.globalDNSServers.isEmpty ? "丢失（空）" : appState.diagnostics.globalDNSServers.joined(separator: ", "))
+                let dnsDisplay: (text: String, color: Color) = {
+                    switch appState.diagnostics.dnsCheckState {
+                    case .notChecked:
+                        return ("检测中...", .secondary)
+                    case .failed:
+                        return ("采集失败", HealthStatus.slow.color)
+                    case .ok:
+                        if appState.diagnostics.globalDNSServers.isEmpty {
+                            return ("丢失（空）", HealthStatus.error.color)
+                        }
+                        return (appState.diagnostics.globalDNSServers.joined(separator: ", "), .primary)
+                    }
+                }()
+                Text(dnsDisplay.text)
                     .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundStyle(appState.diagnostics.globalDNSServers.isEmpty ? HealthStatus.error.color : .primary)
+                    .foregroundStyle(dnsDisplay.color)
             }
 
             HStack {
@@ -362,9 +375,28 @@ struct WidgetContentView: View {
                     .font(.system(size: 10.5, weight: .medium))
                     .foregroundStyle(.secondary)
                 Spacer()
-                Text("\(appState.diagnostics.defaultGateway ?? "无") (\(appState.diagnostics.defaultInterface ?? "--"))")
+                let routeDisplay: (text: String, color: Color) = {
+                    let iface = appState.diagnostics.defaultInterface ?? "--"
+                    switch appState.diagnostics.routeCheckState {
+                    case .notChecked:
+                        return ("检测中...", .secondary)
+                    case .failed:
+                        return ("采集失败", HealthStatus.slow.color)
+                    case .confirmedNoRoute:
+                        return ("无默认路由", HealthStatus.error.color)
+                    case .hasRoute:
+                        if let gw = appState.diagnostics.defaultGateway {
+                            return ("\(gw) (\(iface))", .primary)
+                        } else if appState.diagnostics.hasIPv6DefaultRoute {
+                            return ("IPv6 (\(iface))", .primary)
+                        } else {
+                            return ("隧道直连 (\(iface))", .primary)
+                        }
+                    }
+                }()
+                Text(routeDisplay.text)
                     .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundStyle(appState.diagnostics.defaultGateway == nil ? HealthStatus.error.color : .primary)
+                    .foregroundStyle(routeDisplay.color)
             }
 
             if !appState.diagnostics.interfaces.isEmpty {
@@ -394,8 +426,21 @@ struct WidgetContentView: View {
                             HStack(spacing: 8) {
                                 Text("GW: \(iface.router ?? "无")")
                                     .foregroundStyle(iface.routerMissing ? HealthStatus.slow.color : .secondary)
-                                Text("DNS: \(iface.effectiveDNS.isEmpty ? "丢失" : iface.effectiveDNS.joined(separator: ","))")
-                                    .foregroundStyle(iface.dnsMissing ? HealthStatus.error.color : .secondary)
+                                let ifaceDNSDisplay: (text: String, color: Color) = {
+                                    if !iface.effectiveDNS.isEmpty {
+                                        return ("DNS: \(iface.effectiveDNS.joined(separator: ","))", .secondary)
+                                    }
+                                    switch appState.diagnostics.dnsCheckState {
+                                    case .notChecked:
+                                        return ("DNS: 检测中", .secondary)
+                                    case .failed:
+                                        return ("DNS: 采集失败", HealthStatus.slow.color)
+                                    case .ok:
+                                        return ("DNS: 丢失", HealthStatus.error.color)
+                                    }
+                                }()
+                                Text(ifaceDNSDisplay.text)
+                                    .foregroundStyle(ifaceDNSDisplay.color)
                             }
                             .font(.system(size: 9.8, design: .monospaced))
                             .padding(.leading, 15)
@@ -534,13 +579,15 @@ struct WidgetContentView: View {
                                         expandedPurityGroup = (expandedPurityGroup == group.groupName) ? nil : group.groupName
                                     }
                                 } label: {
-                                    Text(purity.richBadgeText)
+                                    let expired = purity.isExpired()
+                                    let badgeColor = expired ? .secondary : PurityClassifier.color(for: purity)
+                                    Text(expired ? "核验过期·\(purity.countryCode)" : purity.richBadgeText)
                                         .font(.system(size: 10.5, weight: .semibold))
-                                        .foregroundStyle(purityColor(purity.levelRaw))
+                                        .foregroundStyle(badgeColor)
                                         .lineLimit(1)
                                         .padding(.horizontal, 6)
                                         .padding(.vertical, 2)
-                                        .background(purityColor(purity.levelRaw).opacity(0.14), in: Capsule())
+                                        .background(badgeColor.opacity(0.14), in: Capsule())
                                 }
                                 .buttonStyle(.plain)
                                 .help("点击展开 ASN / 风险标记 / 出口 IP 明细")
@@ -700,7 +747,9 @@ struct WidgetContentView: View {
                         in: RoundedRectangle(cornerRadius: 7)
                     )
                     .contentShape(Rectangle())
+                    .allowsHitTesting(!appState.isSwitchingMode && appState.switchingGroupName == nil)
                     .onTapGesture {
+                        guard !appState.isSwitchingMode, appState.switchingGroupName == nil else { return }
                         appState.selectNode(candidate, in: group.groupName)
                     }
                     .onDrag {
@@ -756,8 +805,24 @@ struct WidgetContentView: View {
             HStack(spacing: 6) {
                 Text("性质：\(purity.ispType.isEmpty ? purity.levelLabel : purity.ispType)")
                 Spacer()
-                Text("风险：\(purity.riskFlags.isEmpty ? "无风险" : purity.riskFlags.joined(separator: "、"))")
-                    .foregroundStyle(purity.riskFlags.isEmpty ? HealthStatus.healthy.color : purityColor(purity.levelRaw))
+                let expired = purity.isExpired()
+                let riskText: String = {
+                    if expired {
+                        return "核验过期（上次 \(SharedFormatters.hmsString(from: purity.checkedAt))）"
+                    }
+                    if purity.riskFlags.isEmpty {
+                        return purity.riskVerified ? "无风险" : "未核验（仅 ASN 归属）"
+                    }
+                    return purity.riskFlags.joined(separator: "、")
+                }()
+                Text("风险：\(riskText)")
+                    .foregroundStyle(
+                        expired
+                            ? .secondary
+                            : (purity.riskFlags.isEmpty
+                                ? (purity.riskVerified ? HealthStatus.healthy.color : .secondary)
+                                : purityColor(purity.levelRaw))
+                    )
             }
             .font(.system(size: 11, weight: .medium))
 
@@ -785,7 +850,7 @@ struct WidgetContentView: View {
                 .controlSize(.mini)
 
                 Button("复测") {
-                    Task { await appState.refreshIPPurity(force: true) }
+                    appState.triggerIPPurityRefresh(force: true)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.mini)

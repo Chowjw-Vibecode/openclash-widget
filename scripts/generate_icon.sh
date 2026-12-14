@@ -2,14 +2,14 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-OUT_ICNS="$ROOT_DIR/assets/AppIcon.icns"
-WORK_DIR="/tmp/OpenClashWidgetIconGen"
-ICONSET="$WORK_DIR/AppIcon.iconset"
+OUT_ICNS="${ROOT_DIR}/assets/AppIcon.icns"
+WORK_DIR="$(mktemp -d /tmp/OpenClashWidgetIconGen.XXXXXX)"
+trap 'rm -rf "${WORK_DIR}"' EXIT
+ICONSET="${WORK_DIR}/AppIcon.iconset"
 
-rm -rf "$WORK_DIR"
-mkdir -p "$ICONSET" "$ROOT_DIR/assets"
+mkdir -p "${ICONSET}" "${ROOT_DIR}/assets"
 
-swift - "$WORK_DIR/icon_1024.png" << 'EOF'
+swift - "${WORK_DIR}/icon_1024.png" << 'EOF'
 import AppKit
 
 let outPath = CommandLine.arguments[1]
@@ -84,11 +84,10 @@ try! rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWith
 EOF
 
 for sz in 16 32 128 256 512; do
-    sips -z $sz $sz "$WORK_DIR/icon_1024.png" --out "$ICONSET/icon_${sz}x${sz}.png" >/dev/null
+    sips -z "${sz}" "${sz}" "${WORK_DIR}/icon_1024.png" --out "${ICONSET}/icon_${sz}x${sz}.png" >/dev/null
     sz2=$((sz * 2))
-    sips -z $sz2 $sz2 "$WORK_DIR/icon_1024.png" --out "$ICONSET/icon_${sz}x${sz}@2x.png" >/dev/null
+    sips -z "${sz2}" "${sz2}" "${WORK_DIR}/icon_1024.png" --out "${ICONSET}/icon_${sz}x${sz}@2x.png" >/dev/null
 done
 
-iconutil -c icns "$ICONSET" -o "$OUT_ICNS"
-rm -rf "$WORK_DIR"
-echo "Generated: $OUT_ICNS"
+iconutil -c icns "${ICONSET}" -o "${OUT_ICNS}"
+echo "Generated: ${OUT_ICNS}"

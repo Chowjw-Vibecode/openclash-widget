@@ -13,8 +13,127 @@ final class OpenClashWidgetAppDelegate: NSObject, NSApplicationDelegate, NSPopov
     private var settingsWindow: NSWindow?
     private var cancellables: Set<AnyCancellable> = []
     private var lastURLRefreshAt: Date = .distantPast
+    private static var launchNonce: String = ""
 
     static func main() {
+        let args = CommandLine.arguments
+        if args.count == 2 && args[1] == "--probe-atomic-swap" {
+            print("atomic-swap-v1")
+            Darwin.exit(0)
+        }
+        if (args.count == 5 || args.count == 6) && args[1] == "--hold-host-flock" {
+            let lockPath = args[2]
+            let timeout = TimeInterval(args[3]) ?? 2.0
+            let markerPath = args[4]
+            let parentPID: pid_t = args.count == 6 ? (Int32(args[5]) ?? 0) : 0
+            KernelFileLock.holdHostLockUntilStdinEOF(
+                lockPath: lockPath,
+                timeout: timeout,
+                readyMarkerPath: markerPath,
+                parentPID: parentPID
+            )
+        }
+        if args.count >= 5 && (args[1] == "--with-flock" || args[1] == "--with-host-flock") {
+            let lockPath = args[2]
+            let timeout = TimeInterval(args[3]) ?? 10.0
+            let cmd = args[4]
+            let cmdArgs = Array(args.dropFirst(5))
+            // 持锁后通过 execv 将锁 FD 直接移交给实际事务进程（及同组子进程），锁生命周期与事务严格一致
+            KernelFileLock.execWithExclusiveLock(
+                lockPath: lockPath,
+                timeout: timeout,
+                command: cmd,
+                arguments: cmdArgs,
+                requireReadWriteForHost: args[1] == "--with-host-flock"
+            )
+        }
+        if args.count == 6 && args[1] == "--swap-with-host-lock" {
+            let timeout = TimeInterval(args[5]) ?? 2.0
+            KernelFileLock.swapWithHostLock(
+                stagePath: args[2],
+                destPath: args[3],
+                hostLockPath: args[4],
+                timeout: timeout
+            )
+        }
+        if args.count == 4 && args[1] == "--atomic-swap" {
+            do {
+                try AtomicBundleSwapper.swapOrMove(stagePath: args[2], destPath: args[3])
+                Darwin.exit(0)
+            } catch {
+                fputs("atomic-swap error: \(error.localizedDescription)\n", stderr)
+                Darwin.exit(1)
+            }
+        }
+        if args.count == 4 && args[1] == "--atomic-install-fresh" {
+            do {
+                try AtomicBundleSwapper.moveExclusive(stagePath: args[2], destPath: args[3])
+                Darwin.exit(0)
+            } catch {
+                fputs("atomic-install-fresh error: \(error.localizedDescription)\n", stderr)
+                Darwin.exit(1)
+            }
+        }
+        if args.count == 3 && args[1] == "--is-valid-version" {
+            Darwin.exit(VersionCompare.isValid(args[2]) ? 0 : 1)
+        }
+        if args.count == 4 && args[1] == "--is-newer-version" {
+            guard VersionCompare.isValid(args[2]), VersionCompare.isValid(args[3]) else {
+                Darwin.exit(2)
+            }
+            let ok = VersionCompare.isNewer(args[2], than: args[3])
+            Darwin.exit(ok ? 0 : 1)
+        }
+        if args.count == 5 && args[1] == "--sign-release" {
+            do {
+                let keyText = try String(contentsOfFile: args[2], encoding: .utf8)
+                let sig = try ReleaseSignatureVerifier.sign(assetName: args[3], sha256Hex: args[4], privateKeyHex: keyText)
+                print(sig)
+                Darwin.exit(0)
+            } catch {
+                fputs("sign-release error: \(error.localizedDescription)\n", stderr)
+                Darwin.exit(1)
+            }
+        }
+        if args.count == 5 && args[1] == "--verify-release" {
+            do {
+                let sigText = try String(contentsOfFile: args[4], encoding: .utf8)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let ok = ReleaseSignatureVerifier.verify(signatureHex: sigText, assetName: args[2], sha256Hex: args[3])
+                Darwin.exit(ok ? 0 : 1)
+            } catch {
+                fputs("verify-release error: \(error.localizedDescription)\n", stderr)
+                Darwin.exit(1)
+            }
+        }
+
+        if let idx = args.firstIndex(of: "--launch-nonce"), idx + 1 < args.count {
+            launchNonce = args[idx + 1]
+        }
+
+        // 单一宿主写入实例强制门禁：只有成功获得 .host-instance.lock 排他锁（.acquired）才允许启动；
+        // 若已有实例持锁则仅唤醒既有实例后退出；若锁路径异常不可用（如被替换为 FIFO/链接/目录或无权限）立即失败关闭，绝不无锁双开。
+        let instanceLockPath = SharedPaths.appSupportDirectory
+            .appendingPathComponent(".host-instance.lock")
+            .path
+        let acquireTimeout: TimeInterval = launchNonce.isEmpty ? 0.2 : 1.5
+        let lockOutcome = HostSingleInstanceLock.acquire(lockPath: instanceLockPath, timeout: acquireTimeout)
+        guard lockOutcome == .acquired else {
+            if lockOutcome == .alreadyRunning {
+                if launchNonce.isEmpty {
+                    let myPID = ProcessInfo.processInfo.processIdentifier
+                    for existing in NSRunningApplication.runningApplications(withBundleIdentifier: "io.github.openclashwidget")
+                    where existing.processIdentifier != myPID {
+                        existing.activate()
+                    }
+                    NSWorkspace.shared.open(SharedSnapshotStore.openMenuURL)
+                }
+                Darwin.exit(0)
+            }
+            fputs("OpenClashWidget error: single-instance lock unavailable at \(instanceLockPath); refusing unguarded startup.\n", stderr)
+            Darwin.exit(KernelFileLock.lockPermissionExitCode)
+        }
+
         let app = NSApplication.shared
         let delegate = OpenClashWidgetAppDelegate()
         app.delegate = delegate
@@ -26,6 +145,24 @@ final class OpenClashWidgetAppDelegate: NSObject, NSApplicationDelegate, NSPopov
         setupMenuBar()
         observeState()
         appState.start()
+        writeStartupReadyMarker()
+    }
+
+    /// 原子写入就绪标记文件，供自更新器与安装脚本核验新进程 PID、包路径与版本号后才清理旧版备份
+    private func writeStartupReadyMarker() {
+        let dir = SharedPaths.appSupportDirectory
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let version = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? ""
+        let payload: [String: Any] = [
+            "pid": Int(ProcessInfo.processInfo.processIdentifier),
+            "version": version,
+            "bundlePath": Bundle.main.bundlePath,
+            "nonce": Self.launchNonce,
+            "startedAt": Int(Date().timeIntervalSince1970)
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: []) else { return }
+        let readyURL = dir.appendingPathComponent(".ready.json")
+        try? data.write(to: readyURL, options: .atomic)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -47,8 +184,8 @@ final class OpenClashWidgetAppDelegate: NSObject, NSApplicationDelegate, NSPopov
 
         switch action {
         case "select":
-            // 仅接受携带本进程快照令牌且命中当前展示白名单的节点切换请求，防止外部 URL 劫持分流
-            guard !token.isEmpty, token == appState.widgetActionToken,
+            // 仅接受携带当前已绑定控制器专属快照令牌且命中当前展示白名单的节点切换请求，防止跨控制器错发或外部 URL 劫持
+            guard appState.isValidWidgetSelectToken(token),
                   let group = comps?.queryItems?.first(where: { $0.name == "group" })?.value,
                   let node = comps?.queryItems?.first(where: { $0.name == "node" })?.value,
                   let matchedGroup = appState.displayedGroups.first(where: { $0.groupName == group }),
